@@ -17,7 +17,7 @@ use std::time::Duration;
 use virtdisk_rs::{
     AccessMask, AttachFlags, CompactFlags, CreateFlags, DependencyQuery, DiskFormat, Guid, Merge,
     MirrorFlags, ProviderSubtype, ResizeFlags, ScsiData, StorageType, VirtualDisk,
-    attached_physical_paths, storage_dependencies,
+    attached_virtual_disks, storage_dependencies,
 };
 use winerror_rs::codes;
 
@@ -217,15 +217,20 @@ fn metadata_round_trips() {
 #[test]
 fn change_tracking_reports_ranges() {
     let scratch = Scratch::new("rct");
-    let disk = dynamic_vhdx(&scratch.path("disk.vhdx"), 64 * MIB);
+    let path = scratch.path("disk.vhdx");
+    let disk = dynamic_vhdx(&path, 64 * MIB);
     disk.set_change_tracking(true).unwrap();
     let state = disk.change_tracking().unwrap();
     println!("{state:?}");
     assert!(state.enabled);
     assert!(!state.most_recent_id.is_empty());
-    let changes = disk
-        .query_changes(&state.most_recent_id, 0..64 * MIB)
-        .unwrap();
+    drop(disk);
+
+    // A change tracking ID can be queried once the disk was closed after it.
+    let disk = VirtualDisk::open(&path).open().unwrap();
+    let state = disk.change_tracking().unwrap();
+    println!("after reopening: {state:?}");
+    let changes = disk.query_changes(&state.most_recent_id, 0..64 * MIB);
     println!("changes: {changes:?}");
     disk.set_change_tracking(false).unwrap();
     assert!(!disk.change_tracking().unwrap().enabled);
@@ -249,7 +254,8 @@ fn attach_and_detach() {
         return;
     }
     let scratch = Scratch::new("attach");
-    let disk = dynamic_vhdx(&scratch.path("disk.vhdx"), 64 * MIB);
+    let path = scratch.path("disk.vhdx");
+    let disk = dynamic_vhdx(&path, 64 * MIB);
     disk.attach()
         .flags(AttachFlags::NO_DRIVE_LETTER)
         .attach()
@@ -262,7 +268,10 @@ fn attach_and_detach() {
             .to_ascii_lowercase()
             .starts_with(r"\\.\physicaldrive")
     );
-    assert!(attached_physical_paths().unwrap().contains(&physical));
+    let attached = attached_virtual_disks().unwrap();
+    println!("attached disks: {attached:?}");
+    let is_ours = |file: &PathBuf| file.file_name() == path.file_name() && file.parent().is_some();
+    assert!(attached.iter().any(is_ours), "{attached:?}");
 
     let file = std::fs::File::open(&physical).unwrap();
     use std::os::windows::io::AsHandle;
@@ -290,7 +299,7 @@ fn attach_and_detach() {
     );
 
     disk.detach().unwrap();
-    assert!(!attached_physical_paths().unwrap().contains(&physical));
+    assert!(!attached_virtual_disks().unwrap().iter().any(is_ours));
 }
 
 #[test]

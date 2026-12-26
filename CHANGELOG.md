@@ -14,7 +14,7 @@ A rewrite on [windows-sys](https://crates.io/crates/windows-sys) 0.101 with owne
 - Each piece of `GetVirtualDiskInformation` has its own typed getter (`size`, `identifier`, `parent_location`, `provider_subtype`, `change_tracking` and so on), and each `SetVirtualDiskInformation` version its own setter.
 - Long operations have `*_async` variants that return an `Operation`, with `progress`, `wait`, `wait_timeout` and `cancel`; dropping an unfinished one cancels it. `mirror` and `fork` always return one.
 - `query_changes` returns every changed range as `Range<u64>`; `raw_scsi` takes slices; VHD set snapshots have `take_snapshot`, `delete_snapshot`, `apply_snapshot`, `set_snapshot_path`, `remove_snapshot_entry` and `set_default_snapshot_path`.
-- `attached_physical_paths` and `storage_dependencies` are free functions returning owned values.
+- `attached_virtual_disks` and `storage_dependencies` are free functions returning owned values.
 - Every error is a `winerror_rs::Error`. GUIDs are `winutils_rs::guid::Guid`, re-exported as `virtdisk_rs::Guid`.
 - Edition 2024, MSRV 1.85, licensed MIT OR Apache-2.0. The crate builds on every target; the flag and data types are portable.
 

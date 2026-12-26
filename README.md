@@ -39,7 +39,7 @@ merge.wait()?;
 | `query_changes` | Ranges changed since a resilient change tracking ID |
 | `take_snapshot`, `apply_snapshot`, `delete_snapshot`, ... | VHD set snapshots |
 | `raw_scsi` | Send a SCSI command to the disk |
-| `attached_physical_paths`, `storage_dependencies` | Host-wide queries |
+| `attached_virtual_disks`, `storage_dependencies` | Host-wide queries |
 
 ## Design
 
@@ -58,7 +58,7 @@ merge.wait()?;
 | `attach(sd, flags, 0, &params, None)` | `attach().flags(..).security_descriptor(..).restricted_range(..).attach()` |
 | `detach(flags, 0)` | `detach()` |
 | `get_physical_path() -> String` | `physical_path() -> PathBuf` |
-| `get_all_attached_physical_paths()` | `attached_physical_paths()` |
+| `get_all_attached_virtual_disks()` | `attached_virtual_disks()` |
 | `get_information(version)` and `GetVirtualDiskInfoWrapper` | `size()`, `identifier()`, `parent_location()`, `provider_subtype()`, `change_tracking()` and the other getters |
 | `set_information(&info)` | `set_parent_path`, `set_identifier`, `set_change_tracking` and the other setters |
 | `get_storage_dependency_information(flags, version)` | `storage_dependencies(handle, DependencyQuery)` |
@@ -98,7 +98,7 @@ A rewrite on [windows-sys](https://crates.io/crates/windows-sys) 0.101 with owne
 - Each piece of `GetVirtualDiskInformation` has its own typed getter (`size`, `identifier`, `parent_location`, `provider_subtype`, `change_tracking` and so on), and each `SetVirtualDiskInformation` version its own setter.
 - Long operations have `*_async` variants that return an `Operation`, with `progress`, `wait`, `wait_timeout` and `cancel`; dropping an unfinished one cancels it. `mirror` and `fork` always return one.
 - `query_changes` returns every changed range as `Range<u64>`; `raw_scsi` takes slices; VHD set snapshots have `take_snapshot`, `delete_snapshot`, `apply_snapshot`, `set_snapshot_path`, `remove_snapshot_entry` and `set_default_snapshot_path`.
-- `attached_physical_paths` and `storage_dependencies` are free functions returning owned values.
+- `attached_virtual_disks` and `storage_dependencies` are free functions returning owned values.
 - Every error is a `winerror_rs::Error`. GUIDs are `winutils_rs::guid::Guid`, re-exported as `virtdisk_rs::Guid`.
 - Edition 2024, MSRV 1.85, licensed MIT OR Apache-2.0. The crate builds on every target; the flag and data types are portable.
 

@@ -226,7 +226,7 @@ impl Progress {
     /// The progress as a fraction from 0 to 1, or `None` before the operation
     /// knows its total.
     pub fn fraction(&self) -> Option<f64> {
-        (self.total != 0).then(|| self.current as f64 / self.total as f64)
+        (self.total != 0).then_some(self.current as f64 / self.total as f64)
     }
 }
 

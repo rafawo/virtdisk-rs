@@ -51,7 +51,7 @@ mod sys;
 #[cfg(windows)]
 pub use disk::{
     AttachOptions, CreateOptions, Merge, OpenOptions, ScsiData, ScsiResponse, VirtualDisk,
-    attached_physical_paths,
+    attached_virtual_disks,
 };
 pub use flags::{
     AccessMask, AttachFlags, CompactFlags, CreateFlags, DependencyFlags, DependencyQuery,

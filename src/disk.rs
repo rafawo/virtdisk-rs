@@ -858,9 +858,10 @@ impl<'a> AttachOptions<'a> {
     }
 }
 
-/// The disk device paths, such as `\\.\PhysicalDrive3`, of every virtual
-/// disk attached to the host.
-pub fn attached_physical_paths() -> Result<Vec<PathBuf>> {
+/// The files of every virtual disk attached to the host, such as
+/// `C:\VMs\disk.vhdx`. Use [`VirtualDisk::physical_path`] for the disk
+/// device an open disk is attached as.
+pub fn attached_virtual_disks() -> Result<Vec<PathBuf>> {
     let mut buffer: Vec<u16> = vec![0; 1024];
     loop {
         let mut bytes = (buffer.len() * 2) as u32;
