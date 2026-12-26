@@ -8,6 +8,7 @@
 
 //! Asynchronous VirtDisk operations.
 
+use std::any::Any;
 use std::os::windows::io::{AsHandle, AsRawHandle};
 use std::time::Duration;
 
@@ -33,6 +34,9 @@ pub struct Operation<'a> {
     // `Operation` moves.
     overlapped: Box<OVERLAPPED>,
     event: Event,
+    // The parameters (and any strings they point to) the operation reads,
+    // kept until it finishes.
+    _parameters: Box<dyn Any>,
     finished: bool,
 }
 
@@ -46,24 +50,29 @@ impl core::fmt::Debug for Operation<'_> {
 }
 
 impl<'a> Operation<'a> {
-    /// Starts an operation: `start` gets the `OVERLAPPED` to pass to the
-    /// VirtDisk function and returns its result.
-    pub(crate) fn start(
+    /// Starts an operation: `start` gets the parameters, at their final
+    /// address, and the `OVERLAPPED` to pass to the VirtDisk function, and
+    /// returns its result. Both stay alive until the operation finishes.
+    pub(crate) fn start<P: 'static>(
         disk: &'a VirtualDisk,
-        start: impl FnOnce(*const OVERLAPPED) -> u32,
+        parameters: P,
+        start: impl FnOnce(&P, *const OVERLAPPED) -> u32,
     ) -> Result<Self> {
+        let parameters = Box::new(parameters);
         let event = Event::new(true, false)?;
         let overlapped = Box::new(OVERLAPPED {
             hEvent: event.as_handle().as_raw_handle(),
             ..Default::default()
         });
+        let result = start(&parameters, &*overlapped);
         let mut operation = Operation {
             disk,
             overlapped,
             event,
+            _parameters: parameters,
             finished: false,
         };
-        match start(&*operation.overlapped) {
+        match result {
             0 => operation.finished = true,
             ERROR_IO_PENDING => {}
             code => {

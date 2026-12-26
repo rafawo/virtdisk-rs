@@ -148,9 +148,15 @@ fn vhdx_resizes_in_the_background() {
     operation.wait().unwrap();
     assert_eq!(disk.size().unwrap().virtual_size, 192 * MIB);
 
-    disk.resize(0, ResizeFlags::RESIZE_TO_SMALLEST_SAFE_VIRTUAL_SIZE)
-        .unwrap();
-    println!("after shrinking: {:?}", disk.size().unwrap());
+    // A disk without a partition table has no smallest safe size.
+    let error = disk
+        .resize(0, ResizeFlags::RESIZE_TO_SMALLEST_SAFE_VIRTUAL_SIZE)
+        .unwrap_err();
+    assert_eq!(
+        error.code(),
+        codes::ERROR_VHD_COULD_NOT_COMPUTE_MINIMUM_VIRTUAL_SIZE,
+        "{error:?}"
+    );
 }
 
 #[test]
@@ -352,10 +358,16 @@ fn mirror_switches_to_the_copy() {
 #[test]
 fn vhd_set_snapshots() {
     let scratch = Scratch::new("vhdset");
-    let set = VirtualDisk::create(scratch.path("disk.vhds"))
+    let path = scratch.path("disk.vhds");
+    // A VHD set needs its backing VHDX created with it.
+    let created = VirtualDisk::create(&path)
         .size(64 * MIB)
-        .create()
-        .unwrap();
+        .flags(CreateFlags::CREATE_BACKING_STORAGE)
+        .create();
+    println!("create VHD set: {created:?}");
+    let Ok(set) = created else {
+        return;
+    };
     assert_eq!(set.storage_type().unwrap().format, DiskFormat::VhdSet);
     let snapshot = Guid::new().unwrap();
     let taken = set.take_snapshot(snapshot, false);

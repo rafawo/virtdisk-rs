@@ -125,32 +125,38 @@ impl VirtualDisk {
         check(unsafe { sys::AddVirtualDiskParent(self.raw(), parent.as_ptr()) })
     }
 
-    fn run(&self, start: impl FnOnce(*const OVERLAPPED) -> u32) -> Result<()> {
-        check(start(core::ptr::null()))
-    }
-
-    fn compact_call(&self, flags: CompactFlags, overlapped: *const OVERLAPPED) -> u32 {
-        let parameters = sys::COMPACT_VIRTUAL_DISK_PARAMETERS {
+    fn compact_params() -> sys::COMPACT_VIRTUAL_DISK_PARAMETERS {
+        sys::COMPACT_VIRTUAL_DISK_PARAMETERS {
             Version: sys::COMPACT_VIRTUAL_DISK_VERSION_1,
             ..Default::default()
-        };
-        // SAFETY: the handle is valid; the parameters live for the call, and
-        // the function copies them before an asynchronous return.
-        unsafe { sys::CompactVirtualDisk(self.raw(), flags.bits() as i32, &parameters, overlapped) }
+        }
+    }
+
+    fn compact_call(
+        &self,
+        flags: CompactFlags,
+        parameters: &sys::COMPACT_VIRTUAL_DISK_PARAMETERS,
+        overlapped: *const OVERLAPPED,
+    ) -> u32 {
+        // SAFETY: the handle is valid; the parameters and the OVERLAPPED live
+        // until the operation finishes (see `Operation::start`).
+        unsafe { sys::CompactVirtualDisk(self.raw(), flags.bits() as i32, parameters, overlapped) }
     }
 
     /// Shrinks the file by reclaiming unused blocks. The disk should be
     /// detached, or attached read-only.
     pub fn compact(&self, flags: CompactFlags) -> Result<()> {
-        self.run(|o| self.compact_call(flags, o))
+        check(self.compact_call(flags, &Self::compact_params(), core::ptr::null()))
     }
 
     /// [`compact`](Self::compact) in the background.
     pub fn compact_async(&self, flags: CompactFlags) -> Result<Operation<'_>> {
-        Operation::start(self, |o| self.compact_call(flags, o))
+        Operation::start(self, Self::compact_params(), |p, o| {
+            self.compact_call(flags, p, o)
+        })
     }
 
-    fn merge_call(&self, merge: Merge, overlapped: *const OVERLAPPED) -> u32 {
+    fn merge_params(merge: Merge) -> sys::MERGE_VIRTUAL_DISK_PARAMETERS {
         let mut parameters = sys::MERGE_VIRTUAL_DISK_PARAMETERS::default();
         match merge {
             Merge::Depth(depth) => {
@@ -166,12 +172,20 @@ impl VirtualDisk {
                 parameters.Anonymous.Version2.MergeTargetDepth = target_depth;
             }
         }
+        parameters
+    }
+
+    fn merge_call(
+        &self,
+        parameters: &sys::MERGE_VIRTUAL_DISK_PARAMETERS,
+        overlapped: *const OVERLAPPED,
+    ) -> u32 {
         // SAFETY: as in `compact_call`.
         unsafe {
             sys::MergeVirtualDisk(
                 self.raw(),
                 sys::MERGE_VIRTUAL_DISK_FLAG_NONE,
-                &parameters,
+                parameters,
                 overlapped,
             )
         }
@@ -179,26 +193,36 @@ impl VirtualDisk {
 
     /// Merges a differencing disk into its parents.
     pub fn merge(&self, merge: Merge) -> Result<()> {
-        self.run(|o| self.merge_call(merge, o))
+        check(self.merge_call(&Self::merge_params(merge), core::ptr::null()))
     }
 
     /// [`merge`](Self::merge) in the background.
     pub fn merge_async(&self, merge: Merge) -> Result<Operation<'_>> {
-        Operation::start(self, |o| self.merge_call(merge, o))
+        Operation::start(self, Self::merge_params(merge), |p, o| {
+            self.merge_call(p, o)
+        })
     }
 
-    fn expand_call(&self, new_size: u64, overlapped: *const OVERLAPPED) -> u32 {
+    fn expand_params(new_size: u64) -> sys::EXPAND_VIRTUAL_DISK_PARAMETERS {
         let mut parameters = sys::EXPAND_VIRTUAL_DISK_PARAMETERS {
             Version: sys::EXPAND_VIRTUAL_DISK_VERSION_1,
             ..Default::default()
         };
         parameters.Anonymous.Version1.NewSize = new_size;
+        parameters
+    }
+
+    fn expand_call(
+        &self,
+        parameters: &sys::EXPAND_VIRTUAL_DISK_PARAMETERS,
+        overlapped: *const OVERLAPPED,
+    ) -> u32 {
         // SAFETY: as in `compact_call`.
         unsafe {
             sys::ExpandVirtualDisk(
                 self.raw(),
                 sys::EXPAND_VIRTUAL_DISK_FLAG_NONE,
-                &parameters,
+                parameters,
                 overlapped,
             )
         }
@@ -207,33 +231,46 @@ impl VirtualDisk {
     /// Grows a VHD (not VHDX) to `new_size` bytes. Use
     /// [`resize`](Self::resize) for VHDX files.
     pub fn expand(&self, new_size: u64) -> Result<()> {
-        self.run(|o| self.expand_call(new_size, o))
+        check(self.expand_call(&Self::expand_params(new_size), core::ptr::null()))
     }
 
     /// [`expand`](Self::expand) in the background.
     pub fn expand_async(&self, new_size: u64) -> Result<Operation<'_>> {
-        Operation::start(self, |o| self.expand_call(new_size, o))
+        Operation::start(self, Self::expand_params(new_size), |p, o| {
+            self.expand_call(p, o)
+        })
     }
 
-    fn resize_call(&self, new_size: u64, flags: ResizeFlags, overlapped: *const OVERLAPPED) -> u32 {
+    fn resize_params(new_size: u64) -> sys::RESIZE_VIRTUAL_DISK_PARAMETERS {
         let mut parameters = sys::RESIZE_VIRTUAL_DISK_PARAMETERS {
             Version: sys::RESIZE_VIRTUAL_DISK_VERSION_1,
             ..Default::default()
         };
         parameters.Anonymous.Version1.NewSize = new_size;
+        parameters
+    }
+
+    fn resize_call(
+        &self,
+        flags: ResizeFlags,
+        parameters: &sys::RESIZE_VIRTUAL_DISK_PARAMETERS,
+        overlapped: *const OVERLAPPED,
+    ) -> u32 {
         // SAFETY: as in `compact_call`.
-        unsafe { sys::ResizeVirtualDisk(self.raw(), flags.bits() as i32, &parameters, overlapped) }
+        unsafe { sys::ResizeVirtualDisk(self.raw(), flags.bits() as i32, parameters, overlapped) }
     }
 
     /// Grows or shrinks a VHDX to `new_size` bytes. Shrinking stops at the
     /// end of the last partition unless `flags` allow more.
     pub fn resize(&self, new_size: u64, flags: ResizeFlags) -> Result<()> {
-        self.run(|o| self.resize_call(new_size, flags, o))
+        check(self.resize_call(flags, &Self::resize_params(new_size), core::ptr::null()))
     }
 
     /// [`resize`](Self::resize) in the background.
     pub fn resize_async(&self, new_size: u64, flags: ResizeFlags) -> Result<Operation<'_>> {
-        Operation::start(self, |o| self.resize_call(new_size, flags, o))
+        Operation::start(self, Self::resize_params(new_size), |p, o| {
+            self.resize_call(flags, p, o)
+        })
     }
 
     /// Starts mirroring the disk into `mirror`. The operation keeps running
@@ -241,16 +278,18 @@ impl VirtualDisk {
     /// cancelled or [`break_mirror`](Self::break_mirror) switches the disk
     /// to the mirror.
     pub fn mirror(&self, mirror: impl AsRef<Path>, flags: MirrorFlags) -> Result<Operation<'_>> {
-        let mirror = wide_path(mirror.as_ref())?;
-        Operation::start(self, |overlapped| {
-            let mut parameters = sys::MIRROR_VIRTUAL_DISK_PARAMETERS {
-                Version: sys::MIRROR_VIRTUAL_DISK_VERSION_1,
-                ..Default::default()
-            };
-            parameters.Anonymous.Version1.MirrorVirtualDiskPath = mirror.as_ptr();
-            // SAFETY: as in `compact_call`; the path is copied by the call.
+        let path = wide_path(mirror.as_ref())?;
+        let mut parameters = sys::MIRROR_VIRTUAL_DISK_PARAMETERS {
+            Version: sys::MIRROR_VIRTUAL_DISK_VERSION_1,
+            ..Default::default()
+        };
+        // The path's buffer moves with `path` into the operation, so the
+        // pointer stays valid until the operation finishes.
+        parameters.Anonymous.Version1.MirrorVirtualDiskPath = path.as_ptr();
+        Operation::start(self, (parameters, path), |(parameters, _), overlapped| {
+            // SAFETY: as in `compact_call`.
             unsafe {
-                sys::MirrorVirtualDisk(self.raw(), flags.bits() as i32, &parameters, overlapped)
+                sys::MirrorVirtualDisk(self.raw(), flags.bits() as i32, parameters, overlapped)
             }
         })
     }
@@ -272,15 +311,16 @@ impl VirtualDisk {
         } else {
             sys::FORK_VIRTUAL_DISK_FLAG_NONE
         };
-        Operation::start(self, |overlapped| {
-            let mut parameters = sys::FORK_VIRTUAL_DISK_PARAMETERS {
-                Version: sys::FORK_VIRTUAL_DISK_VERSION_1,
-                ..Default::default()
-            };
-            parameters.Anonymous.Version1.ForkedVirtualDiskPath = path.as_ptr();
+        let mut parameters = sys::FORK_VIRTUAL_DISK_PARAMETERS {
+            Version: sys::FORK_VIRTUAL_DISK_VERSION_1,
+            ..Default::default()
+        };
+        // As in `mirror`, the path's buffer lives as long as the operation.
+        parameters.Anonymous.Version1.ForkedVirtualDiskPath = path.as_ptr();
+        Operation::start(self, (parameters, path), |(parameters, _), overlapped| {
             // SAFETY: as in `compact_call`. The API declares the OVERLAPPED
             // mutable but only the system writes to it.
-            unsafe { sys::ForkVirtualDisk(self.raw(), flags, &parameters, overlapped.cast_mut()) }
+            unsafe { sys::ForkVirtualDisk(self.raw(), flags, parameters, overlapped.cast_mut()) }
         })
     }
 
