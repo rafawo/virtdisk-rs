@@ -1,29 +1,39 @@
 [package]
 name = "virtdisk-rs"
-version = "2.0.0"
+version = "3.0.0"
 authors = ["rafawo <rafawo1@hotmail.com>"]
-license = "MIT/Apache-2.0"
-edition = "2018"
-description = "Rust abstractions for VirtDisk APIs."
+edition = "2024"
+rust-version = "1.85"
+license = "MIT OR Apache-2.0"
+description = "Safe, idiomatic Rust wrappers of the Windows VirtDisk API: create, open, attach, merge, resize and mirror VHD, VHDX and VHD set files."
 repository = "https://github.com/rafawo/virtdisk-rs"
+documentation = "https://docs.rs/virtdisk-rs"
 readme = "README.md"
-keywords = ["windows", "virtdisk", "vhd", "hyper-v", "virtualization"]
+keywords = ["windows", "virtdisk", "vhd", "vhdx", "hyper-v"]
 categories = ["api-bindings", "os::windows-apis"]
-build = "build.rs"
+include = ["src/**", "tests/**", "README.md", "CHANGELOG.md", "LICENSE-MIT", "LICENSE-APACHE"]
+
+[package.metadata.docs.rs]
+default-target = "x86_64-pc-windows-msvc"
+targets = ["x86_64-pc-windows-msvc", "x86_64-unknown-linux-gnu"]
+all-features = true
 
 [dependencies]
-bytefmt = "0.1.7"
-widestring = "0.4.0"
-winapi = { version = "0.3.6", features = [
-    "errhandlingapi",
-    "handleapi",
-    "ioapiset",
-    "rpc",
-    "rpcdce",
-    "securitybaseapi",
-    "synchapi",
-    "winbase",
-    "winerror",
-    "winioctl",
+bitflags = "2"
+winerror-rs = "0.1"
+winutils-rs = "0.3"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.101", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Storage_Vhd",
+    "Win32_System_IO",
 ] }
-winutils-rs = "0.2.0"
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+missing_docs = "warn"
+
+[lints.clippy]
+undocumented_unsafe_blocks = "warn"
