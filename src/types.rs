@@ -1,0 +1,285 @@
+// Copyright (c) 2019-2026 Rafael Alcaraz Mercado. All rights reserved.
+// Licensed under the Apache License, Version 2.0
+// <LICENSE-APACHE or http://www.apache.org/licenses/LICENSE-2.0> or the MIT license
+// <LICENSE-MIT or http://opensource.org/licenses/MIT>, at your option.
+// All files in the project carrying such notice may not be copied, modified, or distributed
+// except according to those terms.
+// THE SOURCE CODE IS AVAILABLE UNDER THE ABOVE CHOSEN LICENSE "AS IS", WITH NO WARRANTIES.
+
+//! Plain data types the VirtDisk functions take and return.
+
+use std::path::{Path, PathBuf};
+
+use winutils_rs::guid::Guid;
+
+use crate::flags::DependencyFlags;
+
+/// The vendor ID of every disk format Windows provides.
+pub const VENDOR_MICROSOFT: Guid = Guid::from_u128(0xec984aec_a0f9_47e9_901f_71415a66345b);
+
+/// A virtual disk file format.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum DiskFormat {
+    /// Let the API decide from the file's extension or contents.
+    Detect,
+    /// An ISO image, read-only.
+    Iso,
+    /// A VHD file.
+    Vhd,
+    /// A VHDX file.
+    Vhdx,
+    /// A VHD set (`.vhds`), which tracks VHDX snapshots for shared disks.
+    VhdSet,
+    /// A format this crate doesn't know, by its device ID.
+    Other(u32),
+}
+
+impl DiskFormat {
+    /// The format a file's extension stands for: `.iso`, `.vhd`, `.vhdx` or
+    /// `.vhds`, in any case. Anything else is [`DiskFormat::Detect`].
+    pub fn from_extension(path: &Path) -> Self {
+        let extension = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or_default();
+        match extension.to_ascii_lowercase().as_str() {
+            "iso" => DiskFormat::Iso,
+            "vhd" => DiskFormat::Vhd,
+            "vhdx" => DiskFormat::Vhdx,
+            "vhds" => DiskFormat::VhdSet,
+            _ => DiskFormat::Detect,
+        }
+    }
+
+    /// The API's device ID for the format.
+    pub const fn device_id(self) -> u32 {
+        match self {
+            DiskFormat::Detect => 0,
+            DiskFormat::Iso => 1,
+            DiskFormat::Vhd => 2,
+            DiskFormat::Vhdx => 3,
+            DiskFormat::VhdSet => 4,
+            DiskFormat::Other(id) => id,
+        }
+    }
+
+    /// The format for an API device ID.
+    pub const fn from_device_id(id: u32) -> Self {
+        match id {
+            0 => DiskFormat::Detect,
+            1 => DiskFormat::Iso,
+            2 => DiskFormat::Vhd,
+            3 => DiskFormat::Vhdx,
+            4 => DiskFormat::VhdSet,
+            other => DiskFormat::Other(other),
+        }
+    }
+}
+
+/// A virtual storage type: a format and the vendor that provides it
+/// (`VIRTUAL_STORAGE_TYPE`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct StorageType {
+    /// The file format.
+    pub format: DiskFormat,
+    /// The vendor; [`VENDOR_MICROSOFT`] for the formats in Windows, nil to
+    /// let the API decide.
+    pub vendor: Guid,
+}
+
+impl StorageType {
+    /// Let the API decide the format and vendor.
+    pub const DETECT: StorageType = StorageType {
+        format: DiskFormat::Detect,
+        vendor: Guid::NIL,
+    };
+
+    /// A format provided by Windows.
+    pub const fn microsoft(format: DiskFormat) -> Self {
+        Self {
+            format,
+            vendor: VENDOR_MICROSOFT,
+        }
+    }
+
+    /// The storage type for a path's extension, or [`StorageType::DETECT`].
+    pub fn for_path(path: &Path) -> Self {
+        match DiskFormat::from_extension(path) {
+            DiskFormat::Detect => Self::DETECT,
+            format => Self::microsoft(format),
+        }
+    }
+}
+
+impl Default for StorageType {
+    fn default() -> Self {
+        Self::DETECT
+    }
+}
+
+/// How a virtual disk stores its data.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ProviderSubtype {
+    /// The file is allocated in full.
+    Fixed,
+    /// The file grows as data is written.
+    Dynamic,
+    /// The file holds changes over a parent disk.
+    Differencing,
+    /// A value this crate doesn't know.
+    Other(u32),
+}
+
+impl ProviderSubtype {
+    /// The subtype for its API value.
+    pub const fn from_raw(raw: u32) -> Self {
+        match raw {
+            2 => ProviderSubtype::Fixed,
+            3 => ProviderSubtype::Dynamic,
+            4 => ProviderSubtype::Differencing,
+            other => ProviderSubtype::Other(other),
+        }
+    }
+}
+
+/// The sizes of a virtual disk, in bytes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct DiskSize {
+    /// The size the guest or host sees.
+    pub virtual_size: u64,
+    /// The size of the file.
+    pub physical_size: u64,
+    /// The block size, or 0 for a fixed disk.
+    pub block_size: u32,
+    /// The logical sector size.
+    pub sector_size: u32,
+}
+
+/// The sector layout of the disk a virtual disk's file is on.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct PhysicalDisk {
+    /// Logical sector size in bytes.
+    pub logical_sector_size: u32,
+    /// Physical sector size in bytes.
+    pub physical_sector_size: u32,
+    /// Whether the file is on a remote file system.
+    pub is_remote: bool,
+}
+
+/// Where a differencing disk's parent is.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub struct ParentLocation {
+    /// Whether the parent was found. If so, `paths` holds its one path;
+    /// otherwise every path the disk tried.
+    pub resolved: bool,
+    /// The parent's path, or the paths that were tried.
+    pub paths: Vec<PathBuf>,
+}
+
+/// The resilient change tracking (RCT) state of a virtual disk.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub struct ChangeTracking {
+    /// Whether change tracking is on.
+    pub enabled: bool,
+    /// Whether there are changes newer than `most_recent_id`.
+    pub newer_changes: bool,
+    /// The most recent change tracking ID, for
+    /// [`VirtualDisk::query_changes`](crate::VirtualDisk::query_changes).
+    pub most_recent_id: String,
+}
+
+/// A storage object that a disk, volume or file depends on.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub struct StorageDependency {
+    /// What the dependency is.
+    pub flags: DependencyFlags,
+    /// Provider specific flags.
+    pub provider_flags: u32,
+    /// The dependency's storage type.
+    pub storage_type: Option<StorageType>,
+    /// How many levels up the chain the dependency is: 1 for the immediate
+    /// one.
+    pub ancestor_level: u32,
+    /// The dependency's device name.
+    pub device_name: String,
+    /// The volume the dependency's file is on.
+    pub host_volume_name: String,
+    /// The volume that depends on it.
+    pub dependent_volume_name: String,
+    /// The dependency's file, relative to `host_volume_name`.
+    pub dependent_volume_relative_path: String,
+}
+
+/// The progress of an asynchronous operation (`VIRTUAL_DISK_PROGRESS`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct Progress {
+    /// The Win32 status: `ERROR_IO_PENDING` while running, 0 once done.
+    pub status: u32,
+    /// How far the operation is.
+    pub current: u64,
+    /// The value `current` reaches when the operation is done.
+    pub total: u64,
+}
+
+impl Progress {
+    /// The progress as a fraction from 0 to 1, or `None` before the operation
+    /// knows its total.
+    pub fn fraction(&self) -> Option<f64> {
+        (self.total != 0).then_some(self.current as f64 / self.total as f64)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn formats_from_extensions() {
+        assert_eq!(
+            DiskFormat::from_extension(Path::new("a.VHDX")),
+            DiskFormat::Vhdx
+        );
+        assert_eq!(
+            DiskFormat::from_extension(Path::new("a.vhd")),
+            DiskFormat::Vhd
+        );
+        assert_eq!(
+            DiskFormat::from_extension(Path::new("a.iso")),
+            DiskFormat::Iso
+        );
+        assert_eq!(
+            DiskFormat::from_extension(Path::new("a.vhds")),
+            DiskFormat::VhdSet
+        );
+        assert_eq!(
+            DiskFormat::from_extension(Path::new("a.img")),
+            DiskFormat::Detect
+        );
+        assert_eq!(StorageType::for_path(Path::new("a")), StorageType::DETECT);
+        assert_eq!(
+            StorageType::for_path(Path::new("a.vhdx")),
+            StorageType {
+                format: DiskFormat::Vhdx,
+                vendor: VENDOR_MICROSOFT
+            }
+        );
+        for id in 0..6 {
+            assert_eq!(DiskFormat::from_device_id(id).device_id(), id);
+        }
+    }
+
+    #[test]
+    fn progress_fraction() {
+        assert_eq!(
+            Progress {
+                status: 0,
+                current: 1,
+                total: 4
+            }
+            .fraction(),
+            Some(0.25)
+        );
+        assert_eq!(Progress::default().fraction(), None);
+    }
+}

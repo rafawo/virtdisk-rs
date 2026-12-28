@@ -1,0 +1,70 @@
+name: CI
+
+on:
+  push:
+    branches: [master, refresh]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+  # Until winerror-rs 0.1 and winutils-rs 0.3 are on crates.io, build against
+  # their refresh branches.
+  PATCH: >-
+    --config patch.crates-io.winerror-rs.git="https://github.com/rafawo/winerror-rs"
+    --config patch.crates-io.winerror-rs.branch="refresh"
+    --config patch.crates-io.winutils-rs.git="https://github.com/rafawo/winutils-rs"
+    --config patch.crates-io.winutils-rs.branch="refresh"
+
+jobs:
+  linux:
+    name: Test (ubuntu-latest)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo test $PATCH --all-targets
+
+  windows:
+    name: Test (windows-latest)
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo test $PATCH --all-targets -- --nocapture
+      - run: cargo test $PATCH --doc
+
+  lint:
+    name: Format, clippy and docs
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+          targets: x86_64-pc-windows-msvc
+      - run: cargo fmt --check
+      - run: cargo clippy $PATCH --all-targets -- -D warnings
+      - run: cargo clippy $PATCH --all-targets --target x86_64-pc-windows-msvc -- -D warnings
+      - run: cargo doc $PATCH --no-deps --target x86_64-pc-windows-msvc
+        env:
+          RUSTDOCFLAGS: -D warnings
+      - name: No windows-sys type in the public API
+        run: |
+          if grep -rl "windows_sys" target/x86_64-pc-windows-msvc/doc/virtdisk_rs/; then
+            echo "windows-sys appears in the public documentation" >&2
+            exit 1
+          fi
+
+  msrv:
+    name: MSRV (1.85)
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.85
+      - run: cargo test $PATCH --all-targets

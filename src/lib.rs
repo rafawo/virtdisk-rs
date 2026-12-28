@@ -1,4 +1,4 @@
-// Copyright (c) 2019 Rafael Alcaraz Mercado. All rights reserved.
+// Copyright (c) 2019-2026 Rafael Alcaraz Mercado. All rights reserved.
 // Licensed under the Apache License, Version 2.0
 // <LICENSE-APACHE or http://www.apache.org/licenses/LICENSE-2.0> or the MIT license
 // <LICENSE-MIT or http://opensource.org/licenses/MIT>, at your option.
@@ -6,35 +6,64 @@
 // except according to those terms.
 // THE SOURCE CODE IS AVAILABLE UNDER THE ABOVE CHOSEN LICENSE "AS IS", WITH NO WARRANTIES.
 
-//! Rust wrapper of VirtDisk APIs
+//! Safe, idiomatic Rust wrappers of the Windows VirtDisk API: create, open,
+//! attach, merge, resize, compact, mirror and fork VHD, VHDX and VHD set
+//! files, track their changes and read their metadata.
 //!
-//! # Overview
+//! ```no_run
+//! # #[cfg(not(windows))] fn main() {}
+//! # #[cfg(windows)]
+//! # fn main() -> winerror_rs::Result<()> {
+//! use virtdisk_rs::{Merge, VirtualDisk};
 //!
-//! This project is a collection of Rust libraries that wrap functionality exposed by [VirtDisk](https://docs.microsoft.com/en-us/windows/desktop/api/virtdisk/).
+//! // A 1 GiB dynamic base disk, and a differencing disk on top of it.
+//! VirtualDisk::create("base.vhdx").size(1 << 30).create()?;
+//! let child = VirtualDisk::create("child.vhdx").parent("base.vhdx").create()?;
+//! println!("{:?}", child.size()?);
+//! drop(child);
 //!
-//! VirtDisk APIs are part of the [Windows 10 SDK](https://developer.microsoft.com/en-us/windows/downloads/windows-10-sdk).
+//! // Merge the child back into its parent, in the background.
+//! let child = VirtualDisk::open("child.vhdx").open()?;
+//! let merge = child.merge_async(Merge::Depth(1))?;
+//! println!("{:?}", merge.progress()?);
+//! merge.wait()?;
+//! # Ok(())
+//! # }
+//! ```
 //!
-//! # Requirements
-//!
-//! For this wrapper to build properly, the following requirements need to be met by the building machine:
-//!
-//! - Windows 10 SDK version **10.0.17763.132**.
-//! - **amd64** architecture.
-//!   - This Rust wrapper, for now, expects to build only in amd64.
-//!
-//! # Wrapped Windows 10 SDK APIs
-//!
-//! **_Note: This section includes the paths in the Windows SDK for the header and lib files based on the default installation path `c:\Program Files (x86)\Windows Kits\10`._**
-//!
-//! The relevant Windows 10 SDK files that this project is wrapping are:
-//! - C:\Program Files (x86)\Windows Kits\10\Include\10.0.18362.0\um\virtdisk.h
-//! - C:\Program Files (x86)\Windows Kits\10\Lib\10.0.18362.0\um\x64\virtdisk.lib
-//! - C:\Windows\System32\virtdisk.dll
-//!
+//! The API is in `virtdisk.dll`, part of Windows. The crate builds on every
+//! target so code using it can be checked anywhere; the flag and data types
+//! are portable, and everything else is Windows only. Every error is a
+//! [`winerror_rs::Error`].
 
-pub mod diskutilities;
-pub mod vhdutilities;
-pub mod virtdisk;
-pub mod virtdiskdefs;
+pub mod flags;
+pub mod types;
 
-pub(crate) mod virtdisk_bindings;
+#[cfg(windows)]
+mod disk;
+#[cfg(windows)]
+mod info;
+#[cfg(windows)]
+mod operation;
+#[cfg(windows)]
+mod sys;
+
+#[cfg(windows)]
+pub use disk::{
+    AttachOptions, CreateOptions, Merge, OpenOptions, ScsiData, ScsiResponse, VirtualDisk,
+    attached_virtual_disks,
+};
+pub use flags::{
+    AccessMask, AttachFlags, CompactFlags, CreateFlags, DependencyFlags, DependencyQuery,
+    MirrorFlags, OpenFlags, ResizeFlags,
+};
+#[cfg(windows)]
+pub use info::storage_dependencies;
+#[cfg(windows)]
+pub use operation::Operation;
+pub use types::{
+    ChangeTracking, DiskFormat, DiskSize, ParentLocation, PhysicalDisk, Progress, ProviderSubtype,
+    StorageDependency, StorageType, VENDOR_MICROSOFT,
+};
+pub use winerror_rs::{Error, Result};
+pub use winutils_rs::guid::Guid;

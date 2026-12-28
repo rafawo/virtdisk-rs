@@ -1,0 +1,525 @@
+// Copyright (c) 2019-2026 Rafael Alcaraz Mercado. All rights reserved.
+// Licensed under the Apache License, Version 2.0
+// <LICENSE-APACHE or http://www.apache.org/licenses/LICENSE-2.0> or the MIT license
+// <LICENSE-MIT or http://opensource.org/licenses/MIT>, at your option.
+// All files in the project carrying such notice may not be copied, modified, or distributed
+// except according to those terms.
+// THE SOURCE CODE IS AVAILABLE UNDER THE ABOVE CHOSEN LICENSE "AS IS", WITH NO WARRANTIES.
+
+//! Information, metadata, storage dependencies and VHD set snapshots.
+
+use std::os::windows::io::{AsRawHandle, BorrowedHandle};
+use std::path::{Path, PathBuf};
+
+use windows_sys::Win32::Storage::Vhd as sys;
+use winerror_rs::{Error, Result, codes};
+use winutils_rs::guid::Guid;
+use winutils_rs::wide;
+
+use crate::disk::VirtualDisk;
+use crate::flags::{DependencyFlags, DependencyQuery};
+use crate::sys::{
+    aligned_buffer, check, from_guid, from_storage_type, guid, split_wide, too_small, wide_path,
+};
+use crate::types::{
+    ChangeTracking, DiskSize, ParentLocation, PhysicalDisk, ProviderSubtype, StorageDependency,
+    StorageType,
+};
+
+/// A `GET_VIRTUAL_DISK_INFO` the API filled, with the bytes it used.
+struct Info {
+    buffer: Vec<u64>,
+    used: usize,
+}
+
+impl Info {
+    fn get(&self) -> &sys::GET_VIRTUAL_DISK_INFO {
+        // SAFETY: the buffer is 8-byte aligned and at least the size of the
+        // structure, and the API filled it.
+        unsafe { &*self.buffer.as_ptr().cast() }
+    }
+
+    /// The UTF-16 units from a variable-sized field at `field` to the end of
+    /// what the API used.
+    fn tail(&self, field: *const u16) -> &[u16] {
+        let start = field as usize - self.buffer.as_ptr() as usize;
+        let end = self.used.min(self.buffer.len() * 8);
+        let len = end.saturating_sub(start) / 2;
+        // SAFETY: `field` points into the buffer, and `len` units from it stay
+        // inside both the buffer and the part the API filled.
+        unsafe { core::slice::from_raw_parts(field, len) }
+    }
+}
+
+/// Reads a `BOOL` field.
+fn flag(value: windows_sys::core::BOOL) -> bool {
+    value != 0
+}
+
+impl VirtualDisk {
+    fn info(&self, version: sys::GET_VIRTUAL_DISK_INFO_VERSION) -> Result<Info> {
+        let mut bytes = core::mem::size_of::<sys::GET_VIRTUAL_DISK_INFO>();
+        loop {
+            let mut buffer = aligned_buffer(bytes);
+            // SAFETY: the buffer is aligned and large enough for the header.
+            unsafe {
+                (*buffer.as_mut_ptr().cast::<sys::GET_VIRTUAL_DISK_INFO>()).Version = version
+            };
+            let mut size = (buffer.len() * 8) as u32;
+            let mut used = 0u32;
+            // SAFETY: the buffer is writable for `size` bytes.
+            let code = unsafe {
+                sys::GetVirtualDiskInformation(
+                    self.raw(),
+                    &mut size,
+                    buffer.as_mut_ptr().cast(),
+                    &mut used,
+                )
+            };
+            if too_small(code) && size as usize > buffer.len() * 8 {
+                bytes = size as usize;
+                continue;
+            }
+            check(code)?;
+            return Ok(Info {
+                buffer,
+                used: used as usize,
+            });
+        }
+    }
+
+    /// The disk's virtual and physical sizes, block size and sector size.
+    pub fn size(&self) -> Result<DiskSize> {
+        let info = self.info(sys::GET_VIRTUAL_DISK_INFO_SIZE)?;
+        // SAFETY: the API filled the field this version asks for.
+        let size = unsafe { info.get().Anonymous.Size };
+        Ok(DiskSize {
+            virtual_size: size.VirtualSize,
+            physical_size: size.PhysicalSize,
+            block_size: size.BlockSize,
+            sector_size: size.SectorSize,
+        })
+    }
+
+    /// The disk's unique ID.
+    pub fn identifier(&self) -> Result<Guid> {
+        let info = self.info(sys::GET_VIRTUAL_DISK_INFO_IDENTIFIER)?;
+        // SAFETY: as in `size`.
+        Ok(from_guid(unsafe { info.get().Anonymous.Identifier }))
+    }
+
+    /// Where a differencing disk's parent is.
+    pub fn parent_location(&self) -> Result<ParentLocation> {
+        let info = self.info(sys::GET_VIRTUAL_DISK_INFO_PARENT_LOCATION)?;
+        // SAFETY: as in `size`.
+        let location = unsafe { &info.get().Anonymous.ParentLocation };
+        let paths = info.tail(location.ParentLocationBuffer.as_ptr());
+        Ok(ParentLocation {
+            resolved: flag(location.ParentResolved),
+            paths: split_wide(paths)
+                .map(|path| PathBuf::from(wide::os_from_wide(path)))
+                .collect(),
+        })
+    }
+
+    /// The unique ID of a differencing disk's parent.
+    pub fn parent_identifier(&self) -> Result<Guid> {
+        let info = self.info(sys::GET_VIRTUAL_DISK_INFO_PARENT_IDENTIFIER)?;
+        // SAFETY: as in `size`.
+        Ok(from_guid(unsafe { info.get().Anonymous.ParentIdentifier }))
+    }
+
+    /// The parent's timestamp that a differencing disk recorded.
+    pub fn parent_timestamp(&self) -> Result<u32> {
+        let info = self.info(sys::GET_VIRTUAL_DISK_INFO_PARENT_TIMESTAMP)?;
+        // SAFETY: as in `size`.
+        Ok(unsafe { info.get().Anonymous.ParentTimestamp })
+    }
+
+    /// The disk's storage type.
+    pub fn storage_type(&self) -> Result<StorageType> {
+        let info = self.info(sys::GET_VIRTUAL_DISK_INFO_VIRTUAL_STORAGE_TYPE)?;
+        // SAFETY: as in `size`.
+        Ok(from_storage_type(unsafe {
+            info.get().Anonymous.VirtualStorageType
+        }))
+    }
+
+    /// Whether the disk is fixed, dynamic or differencing.
+    pub fn provider_subtype(&self) -> Result<ProviderSubtype> {
+        let info = self.info(sys::GET_VIRTUAL_DISK_INFO_PROVIDER_SUBTYPE)?;
+        // SAFETY: as in `size`.
+        Ok(ProviderSubtype::from_raw(unsafe {
+            info.get().Anonymous.ProviderSubtype
+        }))
+    }
+
+    /// Whether the disk is aligned to 4 KiB.
+    pub fn is_4k_aligned(&self) -> Result<bool> {
+        let info = self.info(sys::GET_VIRTUAL_DISK_INFO_IS_4K_ALIGNED)?;
+        // SAFETY: as in `size`.
+        Ok(flag(unsafe { info.get().Anonymous.Is4kAligned }))
+    }
+
+    /// Whether the disk is loaded by the host, attached or not.
+    pub fn is_loaded(&self) -> Result<bool> {
+        let info = self.info(sys::GET_VIRTUAL_DISK_INFO_IS_LOADED)?;
+        // SAFETY: as in `size`.
+        Ok(flag(unsafe { info.get().Anonymous.IsLoaded }))
+    }
+
+    /// The sector layout of the disk the file is on.
+    pub fn physical_disk(&self) -> Result<PhysicalDisk> {
+        let info = self.info(sys::GET_VIRTUAL_DISK_INFO_PHYSICAL_DISK)?;
+        // SAFETY: as in `size`.
+        let disk = unsafe { info.get().Anonymous.PhysicalDisk };
+        Ok(PhysicalDisk {
+            logical_sector_size: disk.LogicalSectorSize,
+            physical_sector_size: disk.PhysicalSectorSize,
+            is_remote: flag(disk.IsRemote),
+        })
+    }
+
+    /// The physical sector size a VHD reports to its users.
+    pub fn vhd_physical_sector_size(&self) -> Result<u32> {
+        let info = self.info(sys::GET_VIRTUAL_DISK_INFO_VHD_PHYSICAL_SECTOR_SIZE)?;
+        // SAFETY: as in `size`.
+        Ok(unsafe { info.get().Anonymous.VhdPhysicalSectorSize })
+    }
+
+    /// The smallest size the disk can shrink to without cutting a partition.
+    pub fn smallest_safe_virtual_size(&self) -> Result<u64> {
+        let info = self.info(sys::GET_VIRTUAL_DISK_INFO_SMALLEST_SAFE_VIRTUAL_SIZE)?;
+        // SAFETY: as in `size`.
+        Ok(unsafe { info.get().Anonymous.SmallestSafeVirtualSize })
+    }
+
+    /// How fragmented the file is, in percent.
+    pub fn fragmentation_percentage(&self) -> Result<u32> {
+        let info = self.info(sys::GET_VIRTUAL_DISK_INFO_FRAGMENTATION)?;
+        // SAFETY: as in `size`.
+        Ok(unsafe { info.get().Anonymous.FragmentationPercentage })
+    }
+
+    /// The ID of the disk's contents, which a copy keeps and
+    /// [`identifier`](Self::identifier) does not.
+    pub fn virtual_disk_id(&self) -> Result<Guid> {
+        let info = self.info(sys::GET_VIRTUAL_DISK_INFO_VIRTUAL_DISK_ID)?;
+        // SAFETY: as in `size`.
+        Ok(from_guid(unsafe { info.get().Anonymous.VirtualDiskId }))
+    }
+
+    /// The resilient change tracking state.
+    pub fn change_tracking(&self) -> Result<ChangeTracking> {
+        let info = self.info(sys::GET_VIRTUAL_DISK_INFO_CHANGE_TRACKING_STATE)?;
+        // SAFETY: as in `size`.
+        let state = unsafe { &info.get().Anonymous.ChangeTrackingState };
+        let id = info.tail(state.MostRecentId.as_ptr());
+        Ok(ChangeTracking {
+            enabled: flag(state.Enabled),
+            newer_changes: flag(state.NewerChanges),
+            most_recent_id: wide::from_wide_lossy(id),
+        })
+    }
+
+    fn set(
+        &self,
+        version: sys::SET_VIRTUAL_DISK_INFO_VERSION,
+        fill: impl FnOnce(&mut sys::SET_VIRTUAL_DISK_INFO_0),
+    ) -> Result<()> {
+        let mut info = sys::SET_VIRTUAL_DISK_INFO {
+            Version: version,
+            ..Default::default()
+        };
+        fill(&mut info.Anonymous);
+        // SAFETY: the handle is valid and the structure, with any path it
+        // points to, lives for the call.
+        check(unsafe { sys::SetVirtualDiskInformation(self.raw(), &info) })
+    }
+
+    /// Points a differencing disk at a new parent path.
+    pub fn set_parent_path(&self, parent: impl AsRef<Path>) -> Result<()> {
+        let parent = wide_path(parent.as_ref())?;
+        self.set(sys::SET_VIRTUAL_DISK_INFO_PARENT_PATH, |info| {
+            info.ParentFilePath = parent.as_ptr()
+        })
+    }
+
+    /// Points the parent `child_depth` levels up the chain at a new path.
+    pub fn set_parent_path_at_depth(
+        &self,
+        child_depth: u32,
+        parent: impl AsRef<Path>,
+    ) -> Result<()> {
+        let parent = wide_path(parent.as_ref())?;
+        self.set(sys::SET_VIRTUAL_DISK_INFO_PARENT_PATH_WITH_DEPTH, |info| {
+            info.ParentPathWithDepthInfo = sys::SET_VIRTUAL_DISK_INFO_0_0 {
+                ChildDepth: child_depth,
+                ParentFilePath: parent.as_ptr(),
+            };
+        })
+    }
+
+    /// Points a differencing disk at a new parent, checked against the
+    /// parent's linkage ID.
+    pub fn set_parent_locator(&self, linkage_id: Guid, parent: impl AsRef<Path>) -> Result<()> {
+        let parent = wide_path(parent.as_ref())?;
+        self.set(sys::SET_VIRTUAL_DISK_INFO_PARENT_LOCATOR, |info| {
+            info.ParentLocator = sys::SET_VIRTUAL_DISK_INFO_0_1 {
+                LinkageId: guid(linkage_id),
+                ParentFilePath: parent.as_ptr(),
+            };
+        })
+    }
+
+    /// Sets the disk's unique ID.
+    pub fn set_identifier(&self, id: Guid) -> Result<()> {
+        self.set(sys::SET_VIRTUAL_DISK_INFO_IDENTIFIER, |info| {
+            info.UniqueIdentifier = guid(id)
+        })
+    }
+
+    /// Sets the physical sector size a VHD reports, 512 or 4096.
+    pub fn set_physical_sector_size(&self, bytes: u32) -> Result<()> {
+        self.set(sys::SET_VIRTUAL_DISK_INFO_PHYSICAL_SECTOR_SIZE, |info| {
+            info.VhdPhysicalSectorSize = bytes
+        })
+    }
+
+    /// Sets the ID of the disk's contents.
+    pub fn set_virtual_disk_id(&self, id: Guid) -> Result<()> {
+        self.set(sys::SET_VIRTUAL_DISK_INFO_VIRTUAL_DISK_ID, |info| {
+            info.VirtualDiskId = guid(id)
+        })
+    }
+
+    /// Turns resilient change tracking on or off. It needs a VHDX file.
+    pub fn set_change_tracking(&self, enabled: bool) -> Result<()> {
+        self.set(sys::SET_VIRTUAL_DISK_INFO_CHANGE_TRACKING_STATE, |info| {
+            info.ChangeTrackingEnabled = enabled.into()
+        })
+    }
+
+    /// The IDs of the disk's metadata items. VHDX files only.
+    pub fn metadata_items(&self) -> Result<Vec<Guid>> {
+        let mut items = vec![sys_guid_nil(); 16];
+        loop {
+            let mut count = items.len() as u32;
+            // SAFETY: the buffer holds `count` GUIDs.
+            let code = unsafe {
+                sys::EnumerateVirtualDiskMetadata(self.raw(), &mut count, items.as_mut_ptr())
+            };
+            if too_small(code) && count as usize > items.len() {
+                items.resize(count as usize, sys_guid_nil());
+                continue;
+            }
+            check(code)?;
+            items.truncate(count as usize);
+            return Ok(items.into_iter().map(from_guid).collect());
+        }
+    }
+
+    /// Reads a metadata item.
+    pub fn metadata(&self, item: Guid) -> Result<Vec<u8>> {
+        let item = guid(item);
+        let mut data = vec![0u8; 256];
+        loop {
+            let mut size = data.len() as u32;
+            // SAFETY: the buffer is writable for `size` bytes.
+            let code = unsafe {
+                sys::GetVirtualDiskMetadata(self.raw(), &item, &mut size, data.as_mut_ptr().cast())
+            };
+            if too_small(code) && size as usize > data.len() {
+                data.resize(size as usize, 0);
+                continue;
+            }
+            check(code)?;
+            data.truncate(size as usize);
+            return Ok(data);
+        }
+    }
+
+    /// Writes a metadata item.
+    pub fn set_metadata(&self, item: Guid, data: &[u8]) -> Result<()> {
+        let item = guid(item);
+        let size = u32::try_from(data.len()).map_err(|_| {
+            Error::with_detail(codes::E_INVALIDARG, "metadata must be smaller than 4 GiB")
+        })?;
+        // SAFETY: the buffer is readable for `size` bytes.
+        check(unsafe { sys::SetVirtualDiskMetadata(self.raw(), &item, size, data.as_ptr().cast()) })
+    }
+
+    /// Deletes a metadata item.
+    pub fn delete_metadata(&self, item: Guid) -> Result<()> {
+        let item = guid(item);
+        // SAFETY: the handle is valid and the GUID lives for the call.
+        check(unsafe { sys::DeleteVirtualDiskMetadata(self.raw(), &item) })
+    }
+
+    /// Takes a snapshot of a VHD set, with ID `snapshot`. A `writeable`
+    /// snapshot stays writable.
+    pub fn take_snapshot(&self, snapshot: Guid, writeable: bool) -> Result<()> {
+        let mut parameters = sys::TAKE_SNAPSHOT_VHDSET_PARAMETERS {
+            Version: sys::TAKE_SNAPSHOT_VHDSET_VERSION_1,
+            ..Default::default()
+        };
+        parameters.Anonymous.Version1.SnapshotId = guid(snapshot);
+        let flags = if writeable {
+            sys::TAKE_SNAPSHOT_VHDSET_FLAG_WRITEABLE
+        } else {
+            sys::TAKE_SNAPSHOT_VHDSET_FLAG_NONE
+        };
+        // SAFETY: the handle is valid and the parameters live for the call.
+        check(unsafe { sys::TakeSnapshotVhdSet(self.raw(), &parameters, flags) })
+    }
+
+    /// Deletes a snapshot of a VHD set. `persist_rct` keeps its change
+    /// tracking information.
+    pub fn delete_snapshot(&self, snapshot: Guid, persist_rct: bool) -> Result<()> {
+        let mut parameters = sys::DELETE_SNAPSHOT_VHDSET_PARAMETERS {
+            Version: sys::DELETE_SNAPSHOT_VHDSET_VERSION_1,
+            ..Default::default()
+        };
+        parameters.Anonymous.Version1.SnapshotId = guid(snapshot);
+        let flags = if persist_rct {
+            sys::DELETE_SNAPSHOT_VHDSET_FLAG_PERSIST_RCT
+        } else {
+            sys::DELETE_SNAPSHOT_VHDSET_FLAG_NONE
+        };
+        // SAFETY: as in `take_snapshot`.
+        check(unsafe { sys::DeleteSnapshotVhdSet(self.raw(), &parameters, flags) })
+    }
+
+    /// Makes `snapshot` the VHD set's current state, recording the current
+    /// leaf as `leaf_snapshot`. A `writeable` result stays writable.
+    pub fn apply_snapshot(
+        &self,
+        snapshot: Guid,
+        leaf_snapshot: Guid,
+        writeable: bool,
+    ) -> Result<()> {
+        let mut parameters = sys::APPLY_SNAPSHOT_VHDSET_PARAMETERS {
+            Version: sys::APPLY_SNAPSHOT_VHDSET_VERSION_1,
+            ..Default::default()
+        };
+        parameters.Anonymous.Version1.SnapshotId = guid(snapshot);
+        parameters.Anonymous.Version1.LeafSnapshotId = guid(leaf_snapshot);
+        let flags = if writeable {
+            sys::APPLY_SNAPSHOT_VHDSET_FLAG_WRITEABLE
+        } else {
+            sys::APPLY_SNAPSHOT_VHDSET_FLAG_NONE
+        };
+        // SAFETY: as in `take_snapshot`.
+        check(unsafe { sys::ApplySnapshotVhdSet(self.raw(), &parameters, flags) })
+    }
+
+    fn modify_vhdset(
+        &self,
+        version: sys::MODIFY_VHDSET_VERSION,
+        writeable: bool,
+        fill: impl FnOnce(&mut sys::MODIFY_VHDSET_PARAMETERS_0),
+    ) -> Result<()> {
+        let mut parameters = sys::MODIFY_VHDSET_PARAMETERS {
+            Version: version,
+            ..Default::default()
+        };
+        fill(&mut parameters.Anonymous);
+        let flags = if writeable {
+            sys::MODIFY_VHDSET_FLAG_WRITEABLE_SNAPSHOT
+        } else {
+            sys::MODIFY_VHDSET_FLAG_NONE
+        };
+        // SAFETY: as in `take_snapshot`; any path lives for the call.
+        check(unsafe { sys::ModifyVhdSet(self.raw(), &parameters, flags) })
+    }
+
+    /// Records a new file path for a snapshot of a VHD set.
+    pub fn set_snapshot_path(&self, snapshot: Guid, path: impl AsRef<Path>) -> Result<()> {
+        let path = wide_path(path.as_ref())?;
+        self.modify_vhdset(sys::MODIFY_VHDSET_SNAPSHOT_PATH, false, |p| {
+            p.SnapshotPath = sys::MODIFY_VHDSET_PARAMETERS_0_0 {
+                SnapshotId: guid(snapshot),
+                SnapshotFilePath: path.as_ptr(),
+            };
+        })
+    }
+
+    /// Removes a snapshot entry from a VHD set without touching its file.
+    pub fn remove_snapshot_entry(&self, snapshot: Guid, writeable: bool) -> Result<()> {
+        self.modify_vhdset(sys::MODIFY_VHDSET_REMOVE_SNAPSHOT, writeable, |p| {
+            p.SnapshotId = guid(snapshot)
+        })
+    }
+
+    /// Sets the path a VHD set gives the files of new snapshots.
+    pub fn set_default_snapshot_path(&self, path: impl AsRef<Path>) -> Result<()> {
+        let path = wide_path(path.as_ref())?;
+        self.modify_vhdset(sys::MODIFY_VHDSET_DEFAULT_SNAPSHOT_PATH, false, |p| {
+            p.DefaultFilePath = path.as_ptr()
+        })
+    }
+}
+
+const fn sys_guid_nil() -> windows_sys::core::GUID {
+    guid(Guid::NIL)
+}
+
+/// The storage a volume, disk or file depends on, such as the virtual disk
+/// files behind an attached disk.
+///
+/// `object` is a handle to a volume (`\\.\C:`), a file, or with
+/// [`DependencyQuery::DISK_HANDLE`] a disk, including a [`VirtualDisk`].
+pub fn storage_dependencies(
+    object: BorrowedHandle<'_>,
+    query: DependencyQuery,
+) -> Result<Vec<StorageDependency>> {
+    let mut bytes = core::mem::size_of::<sys::STORAGE_DEPENDENCY_INFO>() + 4096;
+    loop {
+        let mut buffer = aligned_buffer(bytes);
+        let info = buffer.as_mut_ptr().cast::<sys::STORAGE_DEPENDENCY_INFO>();
+        // SAFETY: the buffer is aligned and large enough for the header.
+        unsafe { (*info).Version = sys::STORAGE_DEPENDENCY_INFO_VERSION_2 };
+        let size = (buffer.len() * 8) as u32;
+        let mut used = 0u32;
+        // SAFETY: the buffer is writable for `size` bytes.
+        let code = unsafe {
+            sys::GetStorageDependencyInformation(
+                object.as_raw_handle(),
+                query.bits() as i32,
+                size,
+                info,
+                &mut used,
+            )
+        };
+        if too_small(code) && used as usize > buffer.len() * 8 {
+            bytes = used as usize;
+            continue;
+        }
+        check(code)?;
+        // SAFETY: the API filled the header and `NumberEntries` version 2
+        // entries after it, whose strings point into the same buffer.
+        let entries = unsafe {
+            let count = (*info).NumberEntries as usize;
+            let first = core::ptr::addr_of!((*info).Anonymous.Version2Entries)
+                .cast::<sys::STORAGE_DEPENDENCY_INFO_TYPE_2>();
+            core::slice::from_raw_parts(first, count)
+        };
+        let text = |ptr: *mut u16| {
+            // SAFETY: each string is null or NUL-terminated inside the buffer.
+            unsafe { wide::from_wide_ptr_lossy(ptr) }
+        };
+        return Ok(entries
+            .iter()
+            .map(|entry| StorageDependency {
+                flags: DependencyFlags::from_bits_retain(entry.DependencyTypeFlags as u32),
+                provider_flags: entry.ProviderSpecificFlags,
+                storage_type: Some(from_storage_type(entry.VirtualStorageType)),
+                ancestor_level: entry.AncestorLevel,
+                device_name: text(entry.DependencyDeviceName),
+                host_volume_name: text(entry.HostVolumeName),
+                dependent_volume_name: text(entry.DependentVolumeName),
+                dependent_volume_relative_path: text(entry.DependentVolumeRelativePath),
+            })
+            .collect());
+    }
+}
