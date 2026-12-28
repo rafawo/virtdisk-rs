@@ -40,6 +40,12 @@ merge.wait()?;
 | `take_snapshot`, `apply_snapshot`, `delete_snapshot`, ... | VHD set snapshots |
 | `raw_scsi` | Send a SCSI command to the disk |
 | `attached_virtual_disks`, `storage_dependencies` | Host-wide queries |
+| `disk.disk()`, `Disk` | The disk device of an attached virtual disk: size, number, online, volumes, GPT layout |
+| `Disk::format`, `create_data_partition`, `format_volume` | Partition a disk as GPT and format its data volume |
+| `Disk::expand_volume`, `Volume` | Grow the partition and NTFS file system after growing the disk; volume size, NTFS details, remount |
+| `Disk::wait_for_volume`, `notify::DeviceNotification` | Wait for a volume to show up; device interface arrival and removal callbacks |
+| `backing_virtual_disk` | The virtual disk file behind a volume or a file on it |
+| `attach_with_cache_mode`, `set_cache_mode` | Attach with a write cache mode, or change it |
 
 ## Design
 
@@ -47,6 +53,8 @@ merge.wait()?;
 - The versioned parameter structs of the C API are gone. Builders set the options, and the crate picks the parameter version they need.
 - An `Operation` borrows its disk and owns the `OVERLAPPED` and event the operation uses. Dropping it before it finishes cancels the operation and waits, so nothing outlives the memory the system writes to.
 - Every error is a [`winerror_rs::Error`](https://docs.rs/winerror-rs), which carries the Win32 code as an `HRESULT` and its system message. The VHD specific codes, such as `ERROR_VHD_INVALID_FILE_SIZE`, are in `winerror_rs::codes`.
+- Formatting goes through `FormatEx2` from fmifs.dll, whose callback has no context pointer. The result reaches the caller through a channel behind a static `Mutex`, and formats in one process run one at a time.
+- `attach_with_cache_mode` and `set_cache_mode` use storage IOCTLs that Windows doesn't document. Everything else uses documented APIs.
 - The crate builds on every target, so code using it can be checked anywhere. The flag and data types are portable; everything that calls VirtDisk is Windows only.
 
 ## Migrating from 2.0
@@ -70,8 +78,27 @@ merge.wait()?;
 | `take_snapshot_vhdset`, `delete_snapshot_vhdset`, `apply_snapshot_vhdset`, `modify_vhdset` | `take_snapshot`, `delete_snapshot`, `apply_snapshot`, `set_snapshot_path`, `remove_snapshot_entry`, `set_default_snapshot_path` |
 | `raw_scsi_virtual_disk(&params, flags)` | `raw_scsi(cdb, ScsiData, sense, srb_flags, rsvd_handle)` |
 | `u32` flags built from `*::Flag` enums | `bitflags` types such as `OpenFlags::NO_PARENTS` |
+| `vhdutilities::create_vhd`, `open_vhd`, `create_diff_vhd`, `create_vhd_from_source` | The `VirtualDisk::create` and `VirtualDisk::open` builders |
+| `mount_vhd(disk, flags, cache_mode)`, `dismount_vhd` | `attach_with_cache_mode(flags, CacheMode)` or `attach()`, then `detach()` |
+| `mount_vhd_temporarily_for_setup` | `attach_with_cache_mode(NO_DRIVE_LETTER \| BYPASS_DEFAULT_ENCRYPTION_POLICY, CacheMode::DISABLE_FLUSHING)` |
+| `mount_vhd_permanently_for_use` | `attach_with_cache_mode(NO_DRIVE_LETTER \| PERMANENT_LIFETIME \| NO_SECURITY_DESCRIPTOR \| BYPASS_DEFAULT_ENCRYPTION_POLICY, CacheMode::CACHE_METADATA)` |
+| `create_base_vhd(path, gb, block_mb, fs)` | `create(path)`, `attach()`, then `disk()?.format(fs)` |
+| `open_vhd_backed_disk`, `get_vhd_volume_path` | `disk()`, then `Disk::wait_for_volume` |
+| `get_vhd_from_filename` | `backing_virtual_disk`, which returns `Option<PathBuf>` |
+| `set_vhd_caching_mode` | `set_cache_mode(CacheMode)` |
+| `get_physical_vhd_size_in_kb` | `size()?.physical_size / 1024` |
+| `expand_vhd(disk, size)` | `resize(size, ResizeFlags::empty())` when `size()?.virtual_size` is smaller |
+| `merge_diff_vhd`, `wait_for_vhd_operation` | `merge_async(Merge::Range { source_depth: 1, target_depth: 2 })?.wait()` |
+| `diskutilities::Disk::open(path, access, flags)` | `Disk::open(path)`, or `Disk::from_handle` |
+| `Disk::force_online`, `force_online_disk` | `Disk::set_online` |
+| `Disk::volume_path`, `volume_path_disk` | `Disk::wait_for_volume(timeout)`, or `Disk::volumes` |
+| `Disk::format(fs) -> PartitionInfo` | `Disk::format(fs) -> FormattedVolume`, with public fields |
+| `force_online_volume` | `Volume::open(path)?.remount()` |
+| `get_ntfsinfo`, which parsed `fsutil` output | `Volume::ntfs_info`, from `FSCTL_GET_NTFS_VOLUME_DATA` |
+| `winutils_rs::diskformat` (`FormatEx2` bindings) | `format_volume(path, &FormatOptions)` |
+| `winutils_rs::utilities::CmNotification` | `notify::DeviceNotification`, with a Rust closure |
 | `WinResult<T>`, `WinResultCode` | `winerror_rs::Result<T>`, `winerror_rs::Error` |
-| `virtdiskdefs` structs | Gone |
+| `virtdiskdefs` structs, `MountedVolume` | Gone |
 
 ## Development
 
@@ -81,7 +108,7 @@ cd virtdisk-rs
 cargo test
 ```
 
-On Windows the tests create real disk files in the temporary folder. The attach tests need an elevated prompt and skip themselves otherwise.
+On Windows the tests create real disk files in the temporary folder. The tests that attach, partition or format disks need an elevated prompt and skip themselves otherwise.
 
 ## Changelog
 
@@ -99,6 +126,9 @@ A rewrite on [windows-sys](https://crates.io/crates/windows-sys) 0.101 with owne
 - Long operations have `*_async` variants that return an `Operation`, with `progress`, `wait`, `wait_timeout` and `cancel`; dropping an unfinished one cancels it. `mirror` and `fork` always return one.
 - `query_changes` returns every changed range as `Range<u64>`; `raw_scsi` takes slices; VHD set snapshots have `take_snapshot`, `delete_snapshot`, `apply_snapshot`, `set_snapshot_path`, `remove_snapshot_entry` and `set_default_snapshot_path`.
 - `attached_virtual_disks` and `storage_dependencies` are free functions returning owned values.
+- Disk and volume utilities, rewritten from the old `vhdutilities` and `diskutilities` modules: `Disk` (size, number, online, volumes, GPT layout, partition and format, expand volume), `Volume` (size, NTFS details, extend, remount), `format_volume`, `backing_virtual_disk`, `attach_with_cache_mode` and `set_cache_mode`.
+- `notify::DeviceNotification` reports device interface arrivals and removals to a Rust closure. It and the format helper move here from winutils-rs, which no longer has them.
+- `Volume::ntfs_info` reads `FSCTL_GET_NTFS_VOLUME_DATA` instead of parsing `fsutil` output, which changed format and broke volume expansion. `Disk::wait_for_volume` waits the full timeout, which the old loop did not.
 - Every error is a `winerror_rs::Error`. GUIDs are `winutils_rs::guid::Guid`, re-exported as `virtdisk_rs::Guid`.
 - Edition 2024, MSRV 1.85, licensed MIT OR Apache-2.0. The crate builds on every target; the flag and data types are portable.
 

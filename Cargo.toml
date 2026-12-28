@@ -25,10 +25,13 @@ winutils-rs = "0.3"
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.101", features = [
+    "Win32_Devices_DeviceAndDriverInstallation",
     "Win32_Foundation",
     "Win32_Security",
+    "Win32_Storage_FileSystem",
     "Win32_Storage_Vhd",
     "Win32_System_IO",
+    "Win32_System_Ioctl",
 ] }
 
 [lints.rust]

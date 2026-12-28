@@ -8,7 +8,9 @@
 
 //! Safe, idiomatic Rust wrappers of the Windows VirtDisk API: create, open,
 //! attach, merge, resize, compact, mirror and fork VHD, VHDX and VHD set
-//! files, track their changes and read their metadata.
+//! files, track their changes and read their metadata. On top of that, the
+//! disk and volume utilities partition and format an attached disk, grow its
+//! volume, and wait for or report devices as they arrive.
 //!
 //! ```no_run
 //! # #[cfg(not(windows))] fn main() {}
@@ -40,14 +42,27 @@ pub mod flags;
 pub mod types;
 
 #[cfg(windows)]
+mod device;
+#[cfg(windows)]
 mod disk;
 #[cfg(windows)]
+mod format;
+#[cfg(windows)]
 mod info;
+#[cfg(windows)]
+mod ioctl;
+#[cfg(windows)]
+pub mod notify;
 #[cfg(windows)]
 mod operation;
 #[cfg(windows)]
 mod sys;
 
+#[cfg(windows)]
+pub use device::{
+    CacheMode, Disk, FormattedVolume, GptLayout, NtfsInfo, Partition, Volume, all_volumes,
+    backing_virtual_disk,
+};
 #[cfg(windows)]
 pub use disk::{
     AttachOptions, CreateOptions, Merge, OpenOptions, ScsiData, ScsiResponse, VirtualDisk,
@@ -57,6 +72,8 @@ pub use flags::{
     AccessMask, AttachFlags, CompactFlags, CreateFlags, DependencyFlags, DependencyQuery,
     MirrorFlags, OpenFlags, ResizeFlags,
 };
+#[cfg(windows)]
+pub use format::{FormatOptions, format_volume};
 #[cfg(windows)]
 pub use info::storage_dependencies;
 #[cfg(windows)]
