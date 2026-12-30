@@ -394,3 +394,25 @@ fn source_copies() {
         .unwrap();
     assert_eq!(copy.size().unwrap().virtual_size, 32 * MIB);
 }
+
+#[test]
+fn handles_change_owner() {
+    use std::os::windows::io::{AsHandle, FromRawHandle, IntoRawHandle};
+
+    let scratch = Scratch::new("handles");
+    let disk = dynamic_vhdx(&scratch.path("disk.vhdx"), 64 * MIB);
+    let identifier = disk.identifier().unwrap();
+
+    // A borrowed view works like the disk and leaves the handle open.
+    {
+        let view = VirtualDisk::borrow(disk.as_handle());
+        assert_eq!(view.identifier().unwrap(), identifier);
+    }
+    assert_eq!(disk.identifier().unwrap(), identifier);
+
+    // Giving up the handle and taking it back keeps it open.
+    let raw = disk.into_raw_handle();
+    // SAFETY: `raw` came from into_raw_handle and nothing else owns it.
+    let disk = unsafe { VirtualDisk::from_raw_handle(raw) };
+    assert_eq!(disk.identifier().unwrap(), identifier);
+}

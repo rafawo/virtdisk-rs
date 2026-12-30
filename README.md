@@ -46,6 +46,7 @@ merge.wait()?;
 | `Disk::wait_for_volume`, `notify::DeviceNotification` | Wait for a volume to show up; device interface arrival and removal callbacks |
 | `backing_virtual_disk` | The virtual disk file behind a volume or a file on it |
 | `attach_with_cache_mode`, `set_cache_mode` | Attach with a write cache mode, or change it |
+| `into_raw_handle`, `from_raw_handle`, `borrow`, `Borrowed` | Give up, take over or borrow the handle of a `VirtualDisk`, `Disk` or `Volume` |
 
 ## Design
 
@@ -90,6 +91,7 @@ merge.wait()?;
 | `expand_vhd(disk, size)` | `resize(size, ResizeFlags::empty())` when `size()?.virtual_size` is smaller |
 | `merge_diff_vhd`, `wait_for_vhd_operation` | `merge_async(Merge::Range { source_depth: 1, target_depth: 2 })?.wait()` |
 | `diskutilities::Disk::open(path, access, flags)` | `Disk::open(path)`, or `Disk::from_handle` |
+| `wrap_handle`, `release_handle`, `get_handle` | `from_raw_handle` or `from_handle`, `into_raw_handle`, `as_raw_handle` or `as_handle` |
 | `Disk::force_online`, `force_online_disk` | `Disk::set_online` |
 | `Disk::volume_path`, `volume_path_disk` | `Disk::wait_for_volume(timeout)`, or `Disk::volumes` |
 | `Disk::format(fs) -> PartitionInfo` | `Disk::format(fs) -> FormattedVolume`, with public fields |
@@ -127,6 +129,7 @@ A rewrite on [windows-sys](https://crates.io/crates/windows-sys) 0.101 with owne
 - `query_changes` returns every changed range as `Range<u64>`; `raw_scsi` takes slices; VHD set snapshots have `take_snapshot`, `delete_snapshot`, `apply_snapshot`, `set_snapshot_path`, `remove_snapshot_entry` and `set_default_snapshot_path`.
 - `attached_virtual_disks` and `storage_dependencies` are free functions returning owned values.
 - Disk and volume utilities, rewritten from the old `vhdutilities` and `diskutilities` modules: `Disk` (size, number, online, volumes, GPT layout, partition and format, expand volume), `Volume` (size, NTFS details, extend, remount), `format_volume`, `backing_virtual_disk`, `attach_with_cache_mode` and `set_cache_mode`.
+- `VirtualDisk`, `Disk` and `Volume` implement `AsRawHandle`, `IntoRawHandle`, `FromRawHandle` and `From<OwnedHandle>`, so a handle can be given up or taken over. `T::borrow` wraps a handle the caller doesn't own as a `Borrowed<T>`, which has every method of `T` and never closes it. Dropping a `VirtualDisk` attached without `PERMANENT_LIFETIME` detaches it, as before; the docs now say so.
 - `notify::DeviceNotification` reports device interface arrivals and removals to a Rust closure. It and the format helper move here from winutils-rs, which no longer has them.
 - `Volume::ntfs_info` reads `FSCTL_GET_NTFS_VOLUME_DATA` instead of parsing `fsutil` output, which changed format and broke volume expansion. `Disk::wait_for_volume` waits the full timeout, which the old loop did not.
 - Every error is a `winerror_rs::Error`. GUIDs are `winutils_rs::guid::Guid`, re-exported as `virtdisk_rs::Guid`.
