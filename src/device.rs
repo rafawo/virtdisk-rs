@@ -8,7 +8,7 @@
 
 //! Disks and volumes: the devices an attached virtual disk shows up as.
 
-use std::os::windows::io::{AsHandle, AsRawHandle, BorrowedHandle, OwnedHandle};
+use std::os::windows::io::{AsHandle, AsRawHandle, OwnedHandle};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
@@ -66,19 +66,7 @@ const FIRST_PARTITION_OFFSET: i64 = 1 << 20;
 /// ```
 #[derive(Debug)]
 pub struct Disk {
-    handle: OwnedHandle,
-}
-
-impl AsHandle for Disk {
-    fn as_handle(&self) -> BorrowedHandle<'_> {
-        self.handle.as_handle()
-    }
-}
-
-impl From<Disk> for OwnedHandle {
-    fn from(disk: Disk) -> Self {
-        disk.handle
-    }
+    pub(crate) handle: OwnedHandle,
 }
 
 /// A volume [`Disk::format`] created.
@@ -140,11 +128,6 @@ impl Disk {
                 FILE_ATTRIBUTE_NORMAL | FILE_FLAG_NO_BUFFERING,
             )?,
         })
-    }
-
-    /// Wraps an open disk handle.
-    pub fn from_handle(handle: OwnedHandle) -> Self {
-        Self { handle }
     }
 
     fn raw(&self) -> HANDLE {
@@ -455,19 +438,7 @@ impl Disk {
 /// on drop.
 #[derive(Debug)]
 pub struct Volume {
-    handle: OwnedHandle,
-}
-
-impl AsHandle for Volume {
-    fn as_handle(&self) -> BorrowedHandle<'_> {
-        self.handle.as_handle()
-    }
-}
-
-impl From<Volume> for OwnedHandle {
-    fn from(volume: Volume) -> Self {
-        volume.handle
-    }
+    pub(crate) handle: OwnedHandle,
 }
 
 /// NTFS details of a volume (`NTFS_VOLUME_DATA_BUFFER`).
@@ -510,11 +481,6 @@ impl Volume {
         Ok(Self {
             handle: open_device(path, READ_WRITE, FILE_ATTRIBUTE_NORMAL)?,
         })
-    }
-
-    /// Wraps an open volume handle.
-    pub fn from_handle(handle: OwnedHandle) -> Self {
-        Self { handle }
     }
 
     fn raw(&self) -> HANDLE {

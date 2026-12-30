@@ -9,7 +9,7 @@
 //! Opening, creating and operating on virtual disks.
 
 use std::ops::Range;
-use std::os::windows::io::{AsHandle, AsRawHandle, BorrowedHandle, FromRawHandle, OwnedHandle};
+use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::{Path, PathBuf};
 
 use windows_sys::Win32::Foundation::HANDLE;
@@ -30,6 +30,17 @@ use crate::types::StorageType;
 /// An open virtual disk: a VHD, VHDX, VHD set or ISO file. The handle closes
 /// on drop.
 ///
+/// # Ownership
+///
+/// A disk attached without [`AttachFlags::PERMANENT_LIFETIME`] detaches when
+/// its last handle closes, so dropping the `VirtualDisk` detaches it. To keep
+/// it attached, attach it with that flag, or give up the handle with
+/// [`IntoRawHandle::into_raw_handle`](std::os::windows::io::IntoRawHandle)
+/// and close it later. [`FromRawHandle`](std::os::windows::io::FromRawHandle)
+/// and [`from_handle`](Self::from_handle) take over a handle, and
+/// [`borrow`](Self::borrow) wraps one the caller doesn't own without ever
+/// closing it.
+///
 /// ```no_run
 /// # fn main() -> winerror_rs::Result<()> {
 /// use virtdisk_rs::{AttachFlags, VirtualDisk};
@@ -43,27 +54,10 @@ use crate::types::StorageType;
 /// ```
 #[derive(Debug)]
 pub struct VirtualDisk {
-    handle: OwnedHandle,
-}
-
-impl AsHandle for VirtualDisk {
-    fn as_handle(&self) -> BorrowedHandle<'_> {
-        self.handle.as_handle()
-    }
-}
-
-impl From<VirtualDisk> for OwnedHandle {
-    fn from(disk: VirtualDisk) -> Self {
-        disk.handle
-    }
+    pub(crate) handle: OwnedHandle,
 }
 
 impl VirtualDisk {
-    /// Wraps a handle from `OpenVirtualDisk` or `CreateVirtualDisk`.
-    pub fn from_handle(handle: OwnedHandle) -> Self {
-        Self { handle }
-    }
-
     pub(crate) fn raw(&self) -> HANDLE {
         self.handle.as_raw_handle()
     }

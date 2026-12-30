@@ -48,6 +48,8 @@ mod disk;
 #[cfg(windows)]
 mod format;
 #[cfg(windows)]
+mod handle;
+#[cfg(windows)]
 mod info;
 #[cfg(windows)]
 mod ioctl;
@@ -74,6 +76,8 @@ pub use flags::{
 };
 #[cfg(windows)]
 pub use format::{FormatOptions, format_volume};
+#[cfg(windows)]
+pub use handle::{Borrowed, BorrowedDisk, BorrowedVirtualDisk, BorrowedVolume};
 #[cfg(windows)]
 pub use info::storage_dependencies;
 #[cfg(windows)]
