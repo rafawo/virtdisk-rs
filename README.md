@@ -29,10 +29,11 @@ merge.wait()?;
 | Item | What it does |
 | --- | --- |
 | `VirtualDisk` | An open virtual disk, closed on drop |
-| `VirtualDisk::open`, `OpenOptions` | Open read-write, read-only, info-only, a VHD set snapshot, or with the older access-mask parameters |
-| `VirtualDisk::create`, `CreateOptions` | Create a dynamic, fixed or differencing disk, or a copy of another disk |
-| `disk.attach()`, `AttachOptions` | Attach to the host, optionally only a byte range |
-| `compact`, `merge`, `expand`, `resize` | Change the disk, with `*_async` variants returning an `Operation` |
+| `VirtualDisk::open`, `OpenOptions` | Open read-write, read-only (ISO images too), info-only, a VHD set snapshot, or with the older access-mask parameters |
+| `VirtualDisk::create`, `CreateOptions` | Create a dynamic, fixed or differencing disk, or a copy of another disk, whole or only what changed; `create_async` does it in the background |
+| `disk.attach()`, `AttachOptions` | Attach to the host, optionally only a byte range or one partition |
+| `compact`, `merge`, `expand`, `resize` | Change the disk, with `*_async` variants |
+| `Operation` | A change that runs in the background: its progress, waiting, cancelling |
 | `mirror`, `break_mirror`, `fork`, `complete_fork` | Copy a disk while it is in use |
 | `size`, `identifier`, `parent_location`, `change_tracking`, ... | Typed getters for each kind of disk information, and matching setters |
 | `metadata_items`, `metadata`, `set_metadata`, `delete_metadata` | VHDX metadata items |
@@ -42,8 +43,9 @@ merge.wait()?;
 | `attached_virtual_disks`, `storage_dependencies` | Host-wide queries |
 | `disk.disk()`, `Disk` | The disk device of an attached virtual disk: size, number, online, volumes, GPT layout |
 | `Disk::format`, `create_data_partition`, `format_volume` | Partition a disk as GPT and format its data volume |
-| `Disk::expand_volume`, `Volume` | Grow the partition and NTFS file system after growing the disk; volume size, NTFS details, remount |
-| `Disk::wait_for_volume`, `notify::DeviceNotification` | Wait for a volume to show up; device interface arrival and removal callbacks |
+| `Disk::initialize_gpt`, `set_partitions`, `volume_on` | The same step by step, for a layout of your own |
+| `Disk::expand_volume`, `Volume` | Grow the partition and NTFS file system after growing the disk; volume size, place on the disks, NTFS details, remount |
+| `Disk::wait_for_volume`, `wait_for_volume_on`, `notify::DeviceNotification` | Wait for a volume to show up; device interface arrival and removal callbacks |
 | `backing_virtual_disk` | The virtual disk file behind a volume or a file on it |
 | `attach_with_cache_mode`, `set_cache_mode` | Attach with a write cache mode, or change it |
 | `into_raw_handle`, `from_raw_handle`, `borrow`, `Borrowed` | Give up, take over or borrow the handle of a `VirtualDisk`, `Disk` or `Volume` |
@@ -52,7 +54,8 @@ merge.wait()?;
 
 - The public API takes and returns Rust types: paths, `Guid`, `Range<u64>`, slices, enums and `bitflags`. windows-sys is an internal detail, and CI checks that none of its types appear in the documentation.
 - The versioned parameter structs of the C API are gone. Builders set the options, and the crate picks the parameter version they need.
-- An `Operation` borrows its disk and owns the `OVERLAPPED` and event the operation uses. Dropping it before it finishes cancels the operation and waits, so nothing outlives the memory the system writes to.
+- An `Operation` borrows its disk and owns the `OVERLAPPED`, the event and the parameters that the system uses. Dropping it before it finishes cancels the operation and waits, so nothing outlives the memory the system writes to. Windows cancels an operation when the thread that started it ends, so start one on a thread that lives long enough.
+- What the helpers choose, the caller can choose too: `Disk::format` makes the usual partitions and formats the last one, and `initialize_gpt`, `set_partitions` and `format_volume` are its steps.
 - Every error is a [`winerror_rs::Error`](https://docs.rs/winerror-rs), which carries the Win32 code as an `HRESULT` and its system message. The VHD specific codes, such as `ERROR_VHD_INVALID_FILE_SIZE`, are in `winerror_rs::codes`.
 - Formatting goes through `FormatEx2` from fmifs.dll, whose callback has no context pointer. The result reaches the caller through a channel behind a static `Mutex`, and formats in one process run one at a time.
 - `attach_with_cache_mode` and `set_cache_mode` use storage IOCTLs that Windows doesn't document. Everything else uses documented APIs.
@@ -76,7 +79,7 @@ merge.wait()?;
 | `get_operation_progress(&overlapped)` | `Operation::progress` |
 | `mirror(flags, &params, &overlapped)`, `fork(..)` | `mirror(path, MirrorFlags) -> Operation`, `fork(path, existing_file) -> Operation` |
 | `query_changes(id, offset, length, flags, &mut ranges)` | `query_changes(id, range) -> Vec<Range<u64>>` |
-| `take_snapshot_vhdset`, `delete_snapshot_vhdset`, `apply_snapshot_vhdset`, `modify_vhdset` | `take_snapshot`, `delete_snapshot`, `apply_snapshot`, `set_snapshot_path`, `remove_snapshot_entry`, `set_default_snapshot_path` |
+| `take_snapshot_vhdset`, `delete_snapshot_vhdset`, `apply_snapshot_vhdset`, `modify_vhdset` | `take_snapshot`, `delete_snapshot`, `apply_snapshot`, `set_snapshot_path`, `remove_snapshot_entry`, `set_default_snapshot_path`. `apply_snapshot` takes the ID to keep the current data under, or `None` to drop it |
 | `raw_scsi_virtual_disk(&params, flags)` | `raw_scsi(cdb, ScsiData, sense, srb_flags, rsvd_handle)` |
 | `u32` flags built from `*::Flag` enums | `bitflags` types such as `OpenFlags::NO_PARENTS` |
 | `vhdutilities::create_vhd`, `open_vhd`, `create_diff_vhd`, `create_vhd_from_source` | The `VirtualDisk::create` and `VirtualDisk::open` builders |
@@ -125,10 +128,10 @@ A rewrite on [windows-sys](https://crates.io/crates/windows-sys) 0.101 with owne
 - Builders replace the versioned parameter structs: `VirtualDisk::open(path)`, `VirtualDisk::create(path)` and `disk.attach()` pick the parameter version from the options set.
 - Flags are `bitflags` types: `AccessMask`, `OpenFlags`, `CreateFlags`, `AttachFlags`, `CompactFlags`, `MirrorFlags`, `ResizeFlags`, `DependencyFlags`, `DependencyQuery`.
 - Each piece of `GetVirtualDiskInformation` has its own typed getter (`size`, `identifier`, `parent_location`, `provider_subtype`, `change_tracking` and so on), and each `SetVirtualDiskInformation` version its own setter.
-- Long operations have `*_async` variants that return an `Operation`, with `progress`, `wait`, `wait_timeout` and `cancel`; dropping an unfinished one cancels it. `mirror` and `fork` always return one.
-- `query_changes` returns every changed range as `Range<u64>`; `raw_scsi` takes slices; VHD set snapshots have `take_snapshot`, `delete_snapshot`, `apply_snapshot`, `set_snapshot_path`, `remove_snapshot_entry` and `set_default_snapshot_path`.
+- Long operations have `*_async` variants that return an `Operation`, with `progress`, `wait`, `wait_timeout` and `cancel`; dropping an unfinished one cancels it. `mirror` and `fork` always return one, and `CreateOptions::create_async` creates a disk that way.
+- `change_tracking` has the whole ID that `query_changes` takes, as a `String` (2.0 cut it to 8 characters); `query_changes` returns every changed range as `Range<u64>`; `raw_scsi` takes slices; VHD set snapshots have `take_snapshot`, `delete_snapshot`, `apply_snapshot`, `set_snapshot_path`, `remove_snapshot_entry` and `set_default_snapshot_path`.
 - `attached_virtual_disks` and `storage_dependencies` are free functions returning owned values.
-- Disk and volume utilities, rewritten from the old `vhdutilities` and `diskutilities` modules: `Disk` (size, number, online, volumes, GPT layout, partition and format, expand volume), `Volume` (size, NTFS details, extend, remount), `format_volume`, `backing_virtual_disk`, `attach_with_cache_mode` and `set_cache_mode`.
+- Disk and volume utilities, rewritten from the old `vhdutilities` and `diskutilities` modules: `Disk` (size, number, online, volumes, reading and writing a GPT layout, partition and format, expand volume), `Volume` (size, extents, NTFS details, extend, remount), `format_volume`, `backing_virtual_disk`, `attach_with_cache_mode` and `set_cache_mode`. They work with the right volume on disks that have several.
 - `VirtualDisk`, `Disk` and `Volume` implement `AsRawHandle`, `IntoRawHandle`, `FromRawHandle` and `From<OwnedHandle>`, so a handle can be given up or taken over. `T::borrow` wraps a handle the caller doesn't own as a `Borrowed<T>`, which has every method of `T` and never closes it. Dropping a `VirtualDisk` attached without `PERMANENT_LIFETIME` detaches it, as before; the docs now say so.
 - `notify::DeviceNotification` reports device interface arrivals and removals to a Rust closure. It and the format helper move here from winutils-rs, which no longer has them.
 - `Volume::ntfs_info` reads `FSCTL_GET_NTFS_VOLUME_DATA` instead of parsing `fsutil` output, which changed format and broke volume expansion. `Disk::wait_for_volume` waits the full timeout, which the old loop did not.

@@ -9,6 +9,7 @@
 //! Formatting volumes with `FormatEx2` from fmifs.dll.
 
 use core::ffi::c_void;
+use std::path::Path;
 use std::sync::Mutex;
 use std::sync::mpsc::{self, Sender};
 use std::time::Duration;
@@ -17,7 +18,7 @@ use windows_sys::Win32::Foundation::ERROR_GEN_FAILURE;
 use winerror_rs::{Error, Result, codes};
 use winutils_rs::library::Library;
 
-use crate::sys::wide_str;
+use crate::sys::{wide_device, wide_str};
 
 // The fmifs.dll values this module uses.
 const FM_MEDIA_FIXED: u32 = 12;
@@ -75,8 +76,7 @@ type FormatEx2 = unsafe extern "system" fn(
 );
 
 /// How to format a volume. The defaults are a quick format with no label,
-/// without short names or transactional NTFS, forced even if the volume is
-/// in use.
+/// without short names or transactional NTFS, even if the volume is in use.
 #[derive(Clone, Debug)]
 pub struct FormatOptions {
     /// The file system: `"NTFS"`, `"ReFS"`, `"FAT32"` or `"exFAT"`.
@@ -89,6 +89,10 @@ pub struct FormatOptions {
     pub quick: bool,
     /// Disable 8.3 short names.
     pub disable_short_names: bool,
+    /// Disable transactional NTFS.
+    pub disable_transactions: bool,
+    /// Format a volume that is in use too: its open handles stop working.
+    pub force: bool,
     /// How many times to try when the format fails, for example because
     /// another process is looking at the new volume.
     pub attempts: u32,
@@ -103,6 +107,8 @@ impl FormatOptions {
             cluster_size: 0,
             quick: true,
             disable_short_names: true,
+            disable_transactions: true,
+            force: true,
             attempts: 3,
         }
     }
@@ -114,9 +120,11 @@ impl FormatOptions {
 static FORMAT: Mutex<Option<Sender<Result<()>>>> = Mutex::new(None);
 static SERIAL: Mutex<()> = Mutex::new(());
 
-unsafe extern "system" fn callback(packet: u32, _length: u32, data: *mut c_void) -> u8 {
-    if packet == FMIFS_FINISHED && !data.is_null() {
-        // SAFETY: a Finished packet carries a FinishedInformation.
+unsafe extern "system" fn callback(packet: u32, length: u32, data: *mut c_void) -> u8 {
+    let has_result = length as usize >= size_of::<FinishedInformation>() && !data.is_null();
+    if packet == FMIFS_FINISHED && has_result {
+        // SAFETY: a Finished packet carries a FinishedInformation, which was
+        // checked to be there.
         let info = unsafe { data.cast::<FinishedInformation>().read_unaligned() };
         let result = match (info.success != 0, info.final_result) {
             (true, _) => Ok(()),
@@ -134,20 +142,30 @@ unsafe extern "system" fn callback(packet: u32, _length: u32, data: *mut c_void)
 /// Formats the volume at `volume_path`, such as `\\?\Volume{..}`.
 ///
 /// Needs administrator rights. Formats in the process run one at a time.
-pub fn format_volume(volume_path: &str, options: &FormatOptions) -> Result<()> {
+pub fn format_volume(volume_path: impl AsRef<Path>, options: &FormatOptions) -> Result<()> {
+    format(volume_path.as_ref(), options)
+}
+
+fn format(volume_path: &Path, options: &FormatOptions) -> Result<()> {
     let fmifs = Library::load_system("fmifs.dll")?;
     // SAFETY: FormatEx2 has this signature.
     let format_ex2: FormatEx2 = unsafe { fmifs.symbol("FormatEx2")? };
-    let volume = wide_str(volume_path.strip_suffix('\\').unwrap_or(volume_path))?;
+    let volume = wide_device(volume_path)?;
     let file_system = wide_str(&options.file_system)?;
     let label = wide_str(&options.label)?;
-    let mut flags = FMIFS_FORMAT_FORCE | FMIFS_FORMAT_TXF_DISABLE;
-    if options.quick {
-        flags |= FMIFS_FORMAT_QUICK;
-    }
-    if options.disable_short_names {
-        flags |= FMIFS_FORMAT_SHORT_NAMES_DISABLE;
-    }
+    let flags = [
+        (options.quick, FMIFS_FORMAT_QUICK),
+        (options.force, FMIFS_FORMAT_FORCE),
+        (
+            options.disable_short_names,
+            FMIFS_FORMAT_SHORT_NAMES_DISABLE,
+        ),
+        (options.disable_transactions, FMIFS_FORMAT_TXF_DISABLE),
+    ];
+    let flags = flags
+        .iter()
+        .filter(|(set, _)| *set)
+        .fold(0, |flags, (_, flag)| flags | flag);
 
     let _serial = SERIAL.lock().unwrap_or_else(|poison| poison.into_inner());
     let (sender, receiver) = mpsc::channel();
@@ -193,7 +211,8 @@ pub fn format_volume(volume_path: &str, options: &FormatOptions) -> Result<()> {
     *FORMAT.lock().unwrap_or_else(|poison| poison.into_inner()) = None;
     result.map_err(|error| {
         error.set_detail(format!(
-            "formatting {volume_path} as {}",
+            "formatting {} as {}",
+            volume_path.display(),
             options.file_system
         ))
     })

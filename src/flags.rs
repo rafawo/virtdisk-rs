@@ -29,7 +29,7 @@ bitflags! {
         const GET_INFO = 0x0008_0000;
         /// Create.
         const CREATE = 0x0010_0000;
-        /// Metadata operations such as compact, merge and expand.
+        /// Operations on the whole disk, such as compact, merge and expand.
         const METAOPS = 0x0020_0000;
         /// Read: attach read-only, detach and get information.
         const READ = 0x000d_0000;
@@ -42,30 +42,34 @@ bitflags! {
     /// Options for opening a virtual disk (`OPEN_VIRTUAL_DISK_FLAG`).
     #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
     pub struct OpenFlags: u32 {
-        /// Open only the given file, not its parents.
+        /// Open only the given file, not its parents, for example to repair a
+        /// link to a parent.
         const NO_PARENTS = 0x1;
-        /// Open an empty file as a blank disk.
+        /// The file is empty: don't check that it holds a virtual disk.
         const BLANK_FILE = 0x2;
-        /// Open a disk that is the boot drive.
+        /// Load the disk that the system boots from. Only for the kernel, at
+        /// boot time.
         const BOOT_DRIVE = 0x4;
-        /// Use the host's cache for the disk.
+        /// Open the file through the host's cache.
         const CACHED_IO = 0x8;
-        /// Open a differencing chain one parent at a time with
-        /// [`VirtualDisk::add_parent`](crate::VirtualDisk::add_parent).
+        /// Open only the given file, and then its parents one at a time with
+        /// [`VirtualDisk::add_parent`](crate::VirtualDisk::add_parent). This
+        /// leaves the paths of the parents in the file as they are.
         const CUSTOM_DIFF_CHAIN = 0x10;
-        /// Use the host's cache for the parents.
+        /// Open the parents, but not the disk itself, through the host's cache.
         const PARENT_CACHED_IO = 0x20;
-        /// Open only the VHD set file, not its backing files.
+        /// Open only the VHD set file, without its virtual disks.
         const VHDSET_FILE_ONLY = 0x40;
-        /// Ignore the relative parent locator.
+        /// Don't look for a parent at its path relative to the child.
         const IGNORE_RELATIVE_PARENT_LOCATOR = 0x80;
-        /// Skip write hardening.
+        /// Don't flush writes to the file, neither of data nor of metadata. A
+        /// crash of the host can then damage the disk.
         const NO_WRITE_HARDENING = 0x100;
-        /// Allow the file to be on a compressed volume.
+        /// Open the file even if it is compressed.
         const SUPPORT_COMPRESSED_VOLUMES = 0x200;
-        /// Allow sparse files on any file system.
+        /// Open the file even if it is sparse, on any file system.
         const SUPPORT_SPARSE_FILES_ANY_FS = 0x400;
-        /// Allow the file to be encrypted.
+        /// Open the file even if it is encrypted.
         const SUPPORT_ENCRYPTED_FILES = 0x800;
     }
 
@@ -74,55 +78,75 @@ bitflags! {
     pub struct CreateFlags: u32 {
         /// Allocate the whole file up front: a fixed size disk.
         const FULL_PHYSICAL_ALLOCATION = 0x1;
-        /// Take a snapshot of the source disk and copy from it, so writes to
-        /// the source are blocked while the copy runs.
+        /// Take ownership of a source that is a physical disk, so that nothing
+        /// changes it during the copy. The disk must be offline or read-only
+        /// already. It doesn't do anything for sources that are files.
         const PREVENT_WRITES_TO_SOURCE_DISK = 0x2;
-        /// Don't copy the parent's metadata into a differencing disk.
+        /// Don't copy the parent's metadata and the state of its blocks into a
+        /// differencing disk: the parent is only a stand-in for the real one,
+        /// which is set later.
         const DO_NOT_COPY_METADATA_FROM_PARENT = 0x4;
-        /// Create the backing storage of a VHD set as well.
+        /// Also create the disk that a VHD set keeps its data in.
         const CREATE_BACKING_STORAGE = 0x8;
-        /// Copy only the changes since the source limit's change tracking ID.
+        /// The limit of the source is a change tracking ID.
+        /// [`CreateOptions::source_changes_since`](crate::CreateOptions::source_changes_since)
+        /// sets it.
         const USE_CHANGE_TRACKING_SOURCE_LIMIT = 0x10;
-        /// Keep the parent's change tracking state.
+        /// If the parent tracks its changes, so does the new differencing
+        /// disk, which then also knows the parent's change tracking IDs.
         const PRESERVE_PARENT_CHANGE_TRACKING_STATE = 0x20;
-        /// Use the original backing storage of a VHD set.
+        /// Move the source's file into the new VHD set instead of copying it.
+        /// Its name can change.
         const VHD_SET_USE_ORIGINAL_BACKING_STORAGE = 0x40;
-        /// Create the file sparse.
+        /// Create a fixed disk as a sparse file, on a file system that
+        /// supports it.
         const SPARSE_FILE = 0x80;
-        /// Make the disk compatible with persistent memory.
+        /// Create a disk that can be the storage of a virtual persistent memory
+        /// device.
         const PMEM_COMPATIBLE = 0x100;
-        /// Allow the file to be on a compressed volume.
+        /// Create the file even on a compressed volume.
         const SUPPORT_COMPRESSED_VOLUMES = 0x200;
-        /// Allow sparse files on any file system.
+        /// Use [`SPARSE_FILE`](Self::SPARSE_FILE) on any file system.
         const SUPPORT_SPARSE_FILES_ANY_FS = 0x400;
     }
 
     /// Options for attaching a virtual disk (`ATTACH_VIRTUAL_DISK_FLAG`).
     #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
     pub struct AttachFlags: u32 {
-        /// Attach read-only.
+        /// Attach read-only. ISO files need it.
         const READ_ONLY = 0x1;
         /// Don't assign drive letters to the disk's volumes.
         const NO_DRIVE_LETTER = 0x2;
-        /// Keep the disk attached after the handle closes, until it is
+        /// Keep the disk attached after its handles are closed, until it is
         /// detached or the host restarts.
         const PERMANENT_LIFETIME = 0x4;
-        /// Don't attach to the local host, only make the disk available.
+        /// The disk isn't for this host but for a virtual machine.
         const NO_LOCAL_HOST = 0x8;
-        /// Ignore the security descriptor.
+        /// Give the disk device the system's default security descriptor, not
+        /// the file's.
         const NO_SECURITY_DESCRIPTOR = 0x10;
-        /// Bypass the default encryption policy.
+        /// Don't apply the host's encryption policy for new volumes to the
+        /// disk.
         const BYPASS_DEFAULT_ENCRYPTION_POLICY = 0x20;
-        /// Attach without Plug and Play.
+        /// Attach the disk without Plug and Play, as a device such as
+        /// `\\.\VhdHardDisk{..}`. It isn't one of the host's disks: Windows
+        /// doesn't look for partitions on it, and gives it no number.
+        ///
+        /// With only one partition attached, such as with
+        /// [`SINGLE_PARTITION`](Self::SINGLE_PARTITION), the device is a
+        /// volume: `\\.\VhdHardDisk{..}\file.txt` is a file on it.
         const NON_PNP = 0x40;
         /// Attach only the range given to
-        /// [`AttachOptions::restricted_range`](crate::AttachOptions::restricted_range).
+        /// [`AttachOptions::restricted_range`](crate::AttachOptions::restricted_range),
+        /// which sets it. It needs [`NON_PNP`](Self::NON_PNP).
         const RESTRICTED_RANGE = 0x80;
-        /// Attach a single partition.
+        /// Attach only the disk's data partition, of which there must be one.
+        /// It needs [`NON_PNP`](Self::NON_PNP).
         const SINGLE_PARTITION = 0x100;
-        /// Register the volume.
+        /// Make a disk attached with [`NON_PNP`](Self::NON_PNP) known as a
+        /// volume.
         const REGISTER_VOLUME = 0x200;
-        /// Attach again when the host boots.
+        /// Attach the disk again the next time the host boots.
         const AT_BOOT = 0x400;
     }
 
@@ -151,9 +175,10 @@ bitflags! {
     /// Options for resizing a virtual disk (`RESIZE_VIRTUAL_DISK_FLAG`).
     #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
     pub struct ResizeFlags: u32 {
-        /// Allow shrinking below the end of the last partition.
+        /// Don't check that the disk's partitions still fit. Shrinking the disk
+        /// can then destroy their data.
         const ALLOW_UNSAFE_VIRTUAL_SIZE = 0x1;
-        /// Shrink to the smallest safe size; the new size is ignored.
+        /// Shrink as far as the disk's partitions allow. The new size must be 0.
         const RESIZE_TO_SMALLEST_SAFE_VIRTUAL_SIZE = 0x2;
     }
 
@@ -161,42 +186,44 @@ bitflags! {
     /// (`GET_STORAGE_DEPENDENCY_FLAG`).
     #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
     pub struct DependencyQuery: u32 {
-        /// Report the volumes the dependencies' files are on as well.
+        /// Report the virtual disks that the volume or disk is on. Without it,
+        /// the report is about the ones whose files are on the volume or disk.
         const HOST_VOLUMES = 0x1;
-        /// The handle is to a disk, not to a volume or a file.
+        /// The handle is to a disk, not to a volume or a folder.
         const DISK_HANDLE = 0x2;
     }
 
-    /// What a storage dependency is (`DEPENDENT_DISK_FLAG`).
+    /// What kind of virtual disk a storage dependency is
+    /// (`DEPENDENT_DISK_FLAG`).
     #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
     pub struct DependencyFlags: u32 {
-        /// Several backing files make up the disk.
+        /// Several files make up the disk.
         const MULT_BACKING_FILES = 0x1;
-        /// Fully allocated.
+        /// The file has room for the whole disk: a fixed one.
         const FULLY_ALLOCATED = 0x2;
         /// Read-only.
         const READ_ONLY = 0x4;
-        /// On a remote file system.
+        /// The file is on another machine.
         const REMOTE = 0x8;
-        /// Holds the system volume.
+        /// The volume on the disk is the system volume.
         const SYSTEM_VOLUME = 0x10;
-        /// Its parent holds the system volume.
+        /// The file is on the system volume.
         const SYSTEM_VOLUME_PARENT = 0x20;
-        /// On removable media.
+        /// The file is on a removable disk.
         const REMOVABLE = 0x40;
-        /// Volumes get no drive letter.
+        /// The volumes on the disk get no drive letters.
         const NO_DRIVE_LETTER = 0x80;
-        /// A parent of a differencing disk.
+        /// A parent in a differencing chain.
         const PARENT = 0x100;
-        /// Not on a host disk.
+        /// Attached to something else than this host, such as a virtual machine.
         const NO_HOST_DISK = 0x200;
-        /// Stays attached after its handle closes.
+        /// Stays attached after its handles are closed.
         const PERMANENT_LIFETIME = 0x400;
-        /// On a compressed volume.
+        /// The file can be on a compressed volume.
         const SUPPORT_COMPRESSED_VOLUMES = 0x800;
-        /// Always allows sparse files.
+        /// The file can be sparse, on any file system.
         const ALWAYS_ALLOW_SPARSE = 0x1000;
-        /// Encrypted files are allowed.
+        /// The file can be encrypted.
         const SUPPORT_ENCRYPTED_FILES = 0x2000;
     }
 }

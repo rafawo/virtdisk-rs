@@ -11,12 +11,14 @@
 //! run the suite elevated to include those tests locally.
 #![cfg(windows)]
 
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use virtdisk_rs::{
     AccessMask, AttachFlags, CompactFlags, CreateFlags, DependencyQuery, DiskFormat, Guid, Merge,
-    MirrorFlags, ProviderSubtype, ResizeFlags, ScsiData, StorageType, VirtualDisk,
+    MirrorFlags, Operation, ProviderSubtype, ResizeFlags, ScsiData, StorageType, VirtualDisk,
     attached_virtual_disks, storage_dependencies,
 };
 use winerror_rs::codes;
@@ -56,6 +58,67 @@ fn dynamic_vhdx(path: &Path, size: u64) -> VirtualDisk {
         .size(size)
         .create()
         .expect("create a dynamic VHDX")
+}
+
+/// Attaches the disk while `work` uses its device.
+fn with_device(disk: &VirtualDisk, work: impl FnOnce(&mut std::fs::File)) {
+    disk.attach()
+        .flags(AttachFlags::NO_DRIVE_LETTER)
+        .attach()
+        .unwrap();
+    disk.disk().unwrap().set_online().unwrap();
+    let mut device = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(disk.physical_path().unwrap())
+        .unwrap();
+    work(&mut device);
+    drop(device);
+    disk.detach().unwrap();
+}
+
+/// Fills the MiB at `offset` of the disk with `byte`.
+fn fill(disk: &VirtualDisk, offset: u64, byte: u8) {
+    with_device(disk, |device| {
+        device.seek(SeekFrom::Start(offset)).unwrap();
+        device.write_all(&[byte; MIB as usize]).unwrap();
+        device.sync_all().unwrap();
+    });
+}
+
+/// What the MiB at each of `offsets` of the disk is filled with.
+fn filled_with<const N: usize>(disk: &VirtualDisk, offsets: [u64; N]) -> [u8; N] {
+    let mut bytes = [0; N];
+    with_device(disk, |device| {
+        for (offset, byte) in offsets.into_iter().zip(&mut bytes) {
+            let mut data = vec![0; MIB as usize];
+            device.seek(SeekFrom::Start(offset)).unwrap();
+            device.read_exact(&mut data).unwrap();
+            *byte = data[0];
+            assert!(data.iter().all(|other| other == byte));
+        }
+    });
+    bytes
+}
+
+/// Waits until a mirror or a fork has copied everything.
+fn wait_for_copy(operation: &mut Operation<'_>) {
+    for _ in 0..600 {
+        let progress = operation.progress().unwrap();
+        println!("{progress:?}");
+        if progress.total != 0 && progress.current == progress.total {
+            return;
+        }
+        assert!(!operation.wait_timeout(Duration::from_millis(100)).unwrap());
+    }
+    panic!("the copy takes too long");
+}
+
+/// Whether `ranges` have all of `wanted` in one of them.
+fn covers(ranges: &[Range<u64>], wanted: Range<u64>) -> bool {
+    ranges
+        .iter()
+        .any(|range| range.start <= wanted.start && range.end >= wanted.end)
 }
 
 #[test]
@@ -160,6 +223,61 @@ fn vhdx_resizes_in_the_background() {
 }
 
 #[test]
+fn a_cancelled_operation_keeps_its_result() {
+    let scratch = Scratch::new("cancel");
+    let disk = dynamic_vhdx(&scratch.path("disk.vhdx"), 64 * MIB);
+    // A mirror runs until it's told to stop.
+    let mut mirror = disk
+        .mirror(scratch.path("mirror.vhdx"), MirrorFlags::empty())
+        .unwrap();
+    assert!(!mirror.wait_timeout(Duration::from_millis(200)).unwrap());
+    assert!(!mirror.is_finished());
+    mirror.cancel().unwrap();
+    for _ in 0..2 {
+        let error = mirror.wait_timeout(Duration::from_secs(60)).unwrap_err();
+        assert_eq!(error.code(), codes::ERROR_OPERATION_ABORTED, "{error:?}");
+    }
+    assert!(mirror.is_finished());
+    // There's nothing left to cancel, which isn't an error.
+    mirror.cancel().unwrap();
+    let error = mirror.wait().unwrap_err();
+    assert_eq!(error.code(), codes::ERROR_OPERATION_ABORTED, "{error:?}");
+    // The disk still uses its own file.
+    assert_eq!(disk.size().unwrap().virtual_size, 64 * MIB);
+}
+
+#[test]
+fn operations_are_sent_between_threads() {
+    fn check<T: Send + Sync>() {}
+    check::<Operation<'_>>();
+    check::<Operation<'static, VirtualDisk>>();
+}
+
+#[test]
+fn a_fixed_disk_is_created_in_the_background() {
+    let scratch = Scratch::new("create-async");
+    let path = scratch.path("fixed.vhdx");
+    let operation = VirtualDisk::create(&path)
+        .size(64 * MIB)
+        .flags(CreateFlags::FULL_PHYSICAL_ALLOCATION)
+        .create_async()
+        .unwrap();
+    println!("progress: {:?}", operation.progress());
+    let disk = operation.wait().unwrap();
+    assert_eq!(disk.provider_subtype().unwrap(), ProviderSubtype::Fixed);
+    assert_eq!(disk.size().unwrap().virtual_size, 64 * MIB);
+    drop(disk);
+    assert!(std::fs::metadata(&path).unwrap().len() > 64 * MIB);
+
+    // One that fails right away does so here.
+    let error = VirtualDisk::create(&path)
+        .size(64 * MIB)
+        .create_async()
+        .unwrap_err();
+    assert_eq!(error.code(), codes::ERROR_FILE_EXISTS, "{error:?}");
+}
+
+#[test]
 fn differencing_disks_merge() {
     let scratch = Scratch::new("merge");
     let base = scratch.path("base.vhdx");
@@ -218,6 +336,16 @@ fn metadata_round_trips() {
     assert_eq!(disk.metadata(item).unwrap(), b"hello from virtdisk-rs");
     disk.delete_metadata(item).unwrap();
     assert!(!disk.metadata_items().unwrap().contains(&item));
+
+    // More data and more items than the first try has room for.
+    let data: Vec<u8> = (0..10_000).map(|n| n as u8).collect();
+    let items: Vec<Guid> = (1..=20).map(Guid::from_u128).collect();
+    for item in &items {
+        disk.set_metadata(*item, &data).unwrap();
+    }
+    assert_eq!(disk.metadata(items[0]).unwrap(), data);
+    let all = disk.metadata_items().unwrap();
+    assert!(items.iter().all(|item| all.contains(item)), "{all:?}");
 }
 
 #[test]
@@ -226,18 +354,40 @@ fn change_tracking_reports_ranges() {
     let path = scratch.path("disk.vhdx");
     let disk = dynamic_vhdx(&path, 64 * MIB);
     disk.set_change_tracking(true).unwrap();
-    let state = disk.change_tracking().unwrap();
-    println!("{state:?}");
-    assert!(state.enabled);
-    assert!(!state.most_recent_id.is_empty());
+    let before = disk.change_tracking().unwrap();
+    println!("{before:?}");
+    assert!(before.enabled && !before.newer_changes);
+    let id = &before.most_recent_id;
+    // Such as rctX:764b341f:10e3:4979:b874:721914c8aab9:00000000.
+    assert!(id.starts_with("rct") && id.len() > 40, "{id}");
+    assert_eq!(disk.query_changes(id, 0..64 * MIB).unwrap(), []);
+    if !is_elevated() {
+        println!("skipped: attaching needs administrator rights");
+        return;
+    }
+    let check = |disk: &VirtualDisk| {
+        let now = disk.change_tracking().unwrap();
+        assert!(now.newer_changes, "{now:?}");
+        assert_eq!(now.most_recent_id, *id);
+        let changes = disk.query_changes(id, 0..64 * MIB).unwrap();
+        println!("changes: {changes:?}");
+        assert!(covers(&changes, 8 * MIB..9 * MIB), "{changes:?}");
+        assert!(!covers(&changes, 32 * MIB..33 * MIB), "{changes:?}");
+        // Only a part of the disk.
+        assert_eq!(disk.query_changes(id, 16 * MIB..64 * MIB).unwrap(), []);
+    };
+    fill(&disk, 8 * MIB, 7);
+    check(&disk);
     drop(disk);
-
-    // A change tracking ID can be queried once the disk was closed after it.
     let disk = VirtualDisk::open(&path).open().unwrap();
-    let state = disk.change_tracking().unwrap();
-    println!("after reopening: {state:?}");
-    let changes = disk.query_changes(&state.most_recent_id, 0..64 * MIB);
-    println!("changes: {changes:?}");
+    check(&disk);
+
+    let error = disk.query_changes("rctX:0", 0..64 * MIB).unwrap_err();
+    assert_eq!(
+        error.code(),
+        codes::ERROR_VHD_INVALID_CHANGE_TRACKING_ID,
+        "{error:?}"
+    );
     disk.set_change_tracking(false).unwrap();
     assert!(!disk.change_tracking().unwrap().enabled);
 }
@@ -276,7 +426,9 @@ fn attach_and_detach() {
     );
     let attached = attached_virtual_disks().unwrap();
     println!("attached disks: {attached:?}");
-    let is_ours = |file: &PathBuf| file.file_name() == path.file_name() && file.parent().is_some();
+    // The path of the temporary folder can be written in other ways.
+    let folder = scratch.0.file_name().unwrap();
+    let is_ours = |file: &PathBuf| file.ends_with(Path::new(folder).join("disk.vhdx"));
     assert!(attached.iter().any(is_ours), "{attached:?}");
 
     let file = std::fs::File::open(&physical).unwrap();
@@ -284,19 +436,25 @@ fn attach_and_detach() {
     let dependencies = storage_dependencies(
         file.as_handle(),
         DependencyQuery::DISK_HANDLE | DependencyQuery::HOST_VOLUMES,
-    );
+    )
+    .unwrap();
     println!("dependencies: {dependencies:?}");
-    assert!(!dependencies.unwrap().is_empty());
+    assert_eq!(dependencies.len(), 1);
+    assert_eq!(
+        dependencies[0].storage_type,
+        StorageType::microsoft(DiskFormat::Vhdx)
+    );
     drop(file);
 
     // INQUIRY, 36 bytes of standard data.
+    const SRB_FLAGS_DATA_IN: u32 = 0x40;
     let mut data = [0u8; 36];
     let mut sense = [0u8; 18];
     let inquiry = disk.raw_scsi(
         &[0x12, 0, 0, 0, 36, 0],
         ScsiData::In(&mut data),
         &mut sense,
-        0,
+        SRB_FLAGS_DATA_IN,
         false,
     );
     println!(
@@ -309,50 +467,124 @@ fn attach_and_detach() {
 }
 
 #[test]
-fn restricted_range_attach() {
+fn a_range_of_a_disk_is_attached() {
     if !is_elevated() {
         println!("skipped: attaching needs administrator rights");
         return;
     }
     let scratch = Scratch::new("restricted");
     let disk = dynamic_vhdx(&scratch.path("disk.vhdx"), 64 * MIB);
-    let attached = disk
-        .attach()
-        .flags(AttachFlags::NO_DRIVE_LETTER)
-        .restricted_range(MIB..33 * MIB)
-        .attach();
-    println!("restricted attach: {attached:?}");
-    if attached.is_ok() {
-        disk.detach().unwrap();
+    fill(&disk, 8 * MIB, 7);
+    // Only without Plug and Play.
+    let range = 8 * MIB..40 * MIB;
+    let options = disk.attach().restricted_range(range.clone());
+    let error = options.attach().unwrap_err();
+    assert_eq!(error.code(), codes::ERROR_INVALID_PARAMETER, "{error:?}");
+    let options = disk.attach().flags(AttachFlags::NON_PNP);
+    options.restricted_range(range).attach().unwrap();
+    let device = disk.physical_path().unwrap();
+    println!("attached as {}", device.display());
+    assert_eq!(disk.disk().unwrap().length().unwrap(), 32 * MIB);
+    let mut start = vec![0; 4096];
+    let mut device = std::fs::File::open(device).unwrap();
+    device.read_exact(&mut start).unwrap();
+    assert_eq!(start, vec![7; 4096]);
+    drop(device);
+    disk.detach().unwrap();
+}
+
+#[test]
+fn iso_images_attach_read_only() {
+    let scratch = Scratch::new("iso");
+    let path = scratch.path("disc.iso");
+    // The least that is an ISO 9660 image: a volume descriptor, and the end of
+    // the descriptors, after 16 empty sectors.
+    let mut image = vec![0u8; 64 * 2048];
+    for (sector, kind) in [(16, 1), (17, 255)] {
+        let descriptor = &mut image[sector * 2048..];
+        descriptor[0] = kind;
+        descriptor[1..6].copy_from_slice(b"CD001");
+        descriptor[6] = 1;
     }
+    std::fs::write(&path, &image).unwrap();
+    let error = VirtualDisk::open(&path).open().unwrap_err();
+    assert_eq!(error.code(), codes::ERROR_INVALID_PARAMETER, "{error:?}");
+    let disc = VirtualDisk::open(&path).read_only(true).open().unwrap();
+    assert_eq!(
+        disc.storage_type().unwrap(),
+        StorageType::microsoft(DiskFormat::Iso)
+    );
+    let size = disc.size().unwrap();
+    assert_eq!((size.virtual_size, size.sector_size), (64 * 2048, 2048));
+    if !is_elevated() {
+        println!("skipped: attaching needs administrator rights");
+        return;
+    }
+    let flags = AttachFlags::READ_ONLY | AttachFlags::NO_DRIVE_LETTER;
+    disc.attach().flags(flags).attach().unwrap();
+    let device = disc.physical_path().unwrap();
+    println!("attached as {}", device.display());
+    let device = device.to_string_lossy().to_ascii_lowercase();
+    assert!(device.starts_with(r"\\.\cdrom"), "{device}");
+    disc.detach().unwrap();
 }
 
 #[test]
 fn mirror_switches_to_the_copy() {
     let scratch = Scratch::new("mirror");
-    let disk = dynamic_vhdx(&scratch.path("disk.vhdx"), 64 * MIB);
-    let mirror_path = scratch.path("mirror.vhdx");
-    let mut operation = match disk.mirror(&mirror_path, MirrorFlags::empty()) {
-        Ok(operation) => operation,
-        Err(error) => {
-            // Some hosts only mirror attached disks.
-            println!("mirror not available here: {error}");
-            return;
-        }
+    let path = scratch.path("disk.vhdx");
+    let disk = dynamic_vhdx(&path, 64 * MIB);
+    let mirror = scratch.path("mirror.vhdx");
+    let mut operation = disk.mirror(&mirror, MirrorFlags::empty()).unwrap();
+    wait_for_copy(&mut operation);
+    disk.break_mirror().unwrap();
+    operation.wait().unwrap();
+
+    // The disk uses the new file, and the old one is free.
+    std::fs::remove_file(&path).unwrap();
+    std::fs::remove_file(&mirror).unwrap_err();
+    let item = Guid::from_u128(1);
+    disk.set_metadata(item, b"x").unwrap();
+    drop(disk);
+    let disk = VirtualDisk::open(&mirror).open().unwrap();
+    assert_eq!(disk.metadata(item).unwrap(), b"x");
+}
+
+#[test]
+fn fork_leaves_the_original_behind() {
+    let scratch = Scratch::new("fork");
+    let path = scratch.path("disk.vhdx");
+    let disk = dynamic_vhdx(&path, 64 * MIB);
+    let [before, after] = [1, 2].map(Guid::from_u128);
+    disk.set_metadata(before, b"x").unwrap();
+    let forked = scratch.path("forked.vhdx");
+    let mut operation = disk.fork(&forked, false).unwrap();
+    wait_for_copy(&mut operation);
+    disk.complete_fork().unwrap();
+    operation.wait().unwrap();
+
+    disk.set_metadata(after, b"x").unwrap();
+    drop(disk);
+    let items = |path: &Path| {
+        let disk = VirtualDisk::open(path).open().unwrap();
+        let items = disk.metadata_items().unwrap();
+        [before, after].map(|item| items.contains(&item))
     };
-    for _ in 0..60 {
-        let progress = operation.progress().unwrap();
-        println!("{progress:?}");
-        if progress.total != 0 && progress.current == progress.total {
-            break;
-        }
-        if operation.wait_timeout(Duration::from_millis(500)).unwrap() {
-            break;
-        }
-    }
-    println!("break mirror: {:?}", disk.break_mirror());
-    drop(operation);
-    assert!(mirror_path.exists());
+    assert_eq!(items(&path), [true, false]);
+    assert_eq!(items(&forked), [true, true]);
+}
+
+#[test]
+fn windows_ends_an_operation_with_its_thread() {
+    let scratch = Scratch::new("thread");
+    let disk = dynamic_vhdx(&scratch.path("disk.vhdx"), 64 * MIB);
+    let mirror = scratch.path("mirror.vhdx");
+    let operation = std::thread::scope(|scope| {
+        let start = || disk.mirror(&mirror, MirrorFlags::empty()).unwrap();
+        scope.spawn(start).join().unwrap()
+    });
+    let error = operation.wait().unwrap_err();
+    assert_eq!(error.code(), codes::ERROR_OPERATION_ABORTED, "{error:?}");
 }
 
 #[test]
@@ -360,24 +592,104 @@ fn vhd_set_snapshots() {
     let scratch = Scratch::new("vhdset");
     let path = scratch.path("disk.vhds");
     // A VHD set needs its backing VHDX created with it.
-    let created = VirtualDisk::create(&path)
+    let set = VirtualDisk::create(&path)
         .size(64 * MIB)
         .flags(CreateFlags::CREATE_BACKING_STORAGE)
-        .create();
-    println!("create VHD set: {created:?}");
-    let Ok(set) = created else {
-        return;
-    };
+        .create()
+        .unwrap();
     assert_eq!(set.storage_type().unwrap().format, DiskFormat::VhdSet);
-    let snapshot = Guid::new().unwrap();
-    let taken = set.take_snapshot(snapshot, false);
-    println!("take snapshot: {taken:?}");
-    if taken.is_ok() {
-        println!(
-            "delete snapshot: {:?}",
-            set.delete_snapshot(snapshot, false)
-        );
+    let [first, second, kept] = [1u128, 2, 3].map(|n| Guid::from_u128(n << 64 | 7));
+    set.take_snapshot(first, false).unwrap();
+    set.take_snapshot(second, false).unwrap();
+    // Back to the first one, with what came after it kept.
+    set.apply_snapshot(first, Some(kept), false).unwrap();
+    drop(set);
+
+    // Read-only snapshots only open that way, and writable ones only without it.
+    let opens = |snapshot| {
+        [true, false].map(|read_only| {
+            let disk = VirtualDisk::open(&path)
+                .snapshot_id(snapshot)
+                .read_only(read_only)
+                .open();
+            match &disk {
+                Ok(disk) => assert_eq!(disk.size().unwrap().virtual_size, 64 * MIB),
+                Err(error) => assert_eq!(error.code(), codes::ERROR_NOT_FOUND),
+            }
+            disk.is_ok()
+        })
+    };
+    assert_eq!(opens(first), [true, false]);
+    assert_eq!(opens(second), [true, false]);
+    assert_eq!(opens(kept), [false, true]);
+
+    let set = VirtualDisk::open(&path).open().unwrap();
+    set.delete_snapshot(second, false).unwrap();
+    assert_eq!(opens(second), [false, false]);
+    // One that the current state builds on can't be written to any more.
+    set.apply_snapshot(kept, None, true).unwrap();
+    assert_eq!(opens(kept), [true, false]);
+    set.apply_snapshot(kept, None, false).unwrap();
+}
+
+/// As a backup does, which copies only what changed since the last one.
+#[test]
+fn changes_since_a_snapshot() {
+    if !is_elevated() {
+        println!("skipped: attaching needs administrator rights");
+        return;
     }
+    let scratch = Scratch::new("incremental");
+    let set = VirtualDisk::create(scratch.path("disk.vhds"))
+        .size(64 * MIB)
+        .flags(CreateFlags::CREATE_BACKING_STORAGE)
+        .create()
+        .unwrap();
+    set.set_change_tracking(true).unwrap();
+    let [first, second] = [1u128, 2].map(|n| Guid::from_u128(n << 64 | 7));
+    fill(&set, 4 * MIB, 1);
+    set.take_snapshot(first, false).unwrap();
+    let since = set.change_tracking().unwrap().most_recent_id;
+    fill(&set, 8 * MIB, 2);
+    set.take_snapshot(second, false).unwrap();
+    assert_ne!(set.change_tracking().unwrap().most_recent_id, since);
+    fill(&set, 16 * MIB, 3);
+    set.delete_snapshot(first, true).unwrap();
+
+    let changes = set.query_changes(&since, 0..64 * MIB).unwrap();
+    let changed = [4, 8, 16, 32].map(|at| covers(&changes, at * MIB..(at + 1) * MIB));
+    assert_eq!(changed, [false, true, true, false], "{changes:?}");
+}
+
+#[test]
+fn copies_only_the_changes() {
+    if !is_elevated() {
+        println!("skipped: attaching needs administrator rights");
+        return;
+    }
+    let scratch = Scratch::new("changes");
+    let [base, child] = ["base.vhdx", "child.vhdx"].map(|name| scratch.path(name));
+    fill(&dynamic_vhdx(&base, 64 * MIB), 8 * MIB, 1);
+    let disk = VirtualDisk::create(&child).parent(&base).create().unwrap();
+    fill(&disk, 16 * MIB, 2);
+    disk.set_change_tracking(true).unwrap();
+    let id = disk.change_tracking().unwrap().most_recent_id;
+    fill(&disk, 24 * MIB, 3);
+    drop(disk);
+
+    // An empty disk as the parent shows what a copy has itself.
+    let empty = scratch.path("empty.vhdx");
+    drop(dynamic_vhdx(&empty, 64 * MIB));
+    let copy = |name: &str| VirtualDisk::create(scratch.path(name)).source(&child);
+    let offsets = [8 * MIB, 16 * MIB, 24 * MIB];
+    let whole = copy("whole.vhdx").create().unwrap();
+    assert_eq!(filled_with(&whole, offsets), [1, 2, 3]);
+    let above = copy("above.vhdx").source_above(&base);
+    let above = above.parent(&empty).create().unwrap();
+    assert_eq!(filled_with(&above, offsets), [0, 2, 3]);
+    let since = copy("since.vhdx").source_changes_since(&id);
+    let since = since.parent(&empty).create().unwrap();
+    assert_eq!(filled_with(&since, offsets), [0, 0, 3]);
 }
 
 #[test]

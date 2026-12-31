@@ -26,7 +26,7 @@
 //!
 //! // Merge the child back into its parent, in the background.
 //! let child = VirtualDisk::open("child.vhdx").open()?;
-//! let merge = child.merge_async(Merge::Depth(1))?;
+//! let merge = child.merge_async(Merge::Range { source_depth: 1, target_depth: 2 })?;
 //! println!("{:?}", merge.progress()?);
 //! merge.wait()?;
 //! # Ok(())
@@ -62,8 +62,8 @@ mod sys;
 
 #[cfg(windows)]
 pub use device::{
-    CacheMode, Disk, FormattedVolume, GptLayout, NtfsInfo, Partition, Volume, all_volumes,
-    backing_virtual_disk,
+    CacheMode, Disk, FormattedVolume, GptLayout, NtfsInfo, Partition, Volume, VolumeExtent,
+    all_volumes, backing_virtual_disk,
 };
 #[cfg(windows)]
 pub use disk::{

@@ -47,9 +47,9 @@ type Callback = dyn Fn(DeviceInterfaceEvent) + Send + Sync;
 /// A registration for device interface notifications (`CM_Register_Notification`),
 /// removed on drop.
 ///
-/// The callback runs on a system thread pool thread. Dropping the
-/// registration waits for running callbacks to return, so don't drop it from
-/// inside its own callback.
+/// The callback runs on a system thread pool thread, where a panic in it is
+/// caught and has no effect. Dropping the registration waits for running
+/// callbacks to return, so don't drop it from inside its own callback.
 ///
 /// ```no_run
 /// # fn main() -> winerror_rs::Result<()> {
