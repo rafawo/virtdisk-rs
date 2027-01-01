@@ -355,8 +355,9 @@ impl Disk {
     ///
     /// Windows Server 2022 loses the volumes of some disks, if others with the
     /// same ID come or go at the same time, such as the children of one parent. So
-    /// if none shows up for 5 seconds, this takes the disk offline and online
-    /// again, which brings them back.
+    /// if none shows up for 2 seconds, this takes the disk offline and online
+    /// again, which brings them back. If it doesn't, this tries again after 4 more
+    /// seconds, after 8, and so on.
     ///
     /// To do it step by step, call [`set_online`](Self::set_online), then
     /// [`wait_for_volume_on`](Self::wait_for_volume_on), and then
@@ -375,7 +376,8 @@ impl Disk {
         online: bool,
         find: impl Fn() -> Result<Option<String>>,
     ) -> Result<String> {
-        const RETRY: Duration = Duration::from_secs(5);
+        // Most volumes take a tenth of this.
+        const PATIENCE: Duration = Duration::from_secs(2);
         let (sender, arrivals) = mpsc::channel();
         let _registration =
             DeviceNotification::device_interfaces(VOLUME_INTERFACE, move |event| {
@@ -384,7 +386,7 @@ impl Disk {
                 }
             })?;
         let start = Instant::now();
-        let mut online_since = start;
+        let (mut online_since, mut patience) = (start, PATIENCE);
         loop {
             let volume = find()?;
             // After that: the volumes of a disk that goes offline are still
@@ -407,16 +409,19 @@ impl Disk {
                 // was just attached, and take it offline after this.
                 self.set_online()?;
                 online_since = Instant::now();
-            } else if online && online_since.elapsed() >= RETRY {
+            } else if online && online_since.elapsed() >= patience {
                 // The partitions are there, but not their volumes. Waiting longer
-                // doesn't help then, nor does another `set_online` alone.
+                // doesn't help then, nor does another `set_online` alone. It does if
+                // the computer is only slow, so the next try comes later.
                 let hidden = attributes | DiskAttributes::OFFLINE;
                 if self.set_attributes(hidden).is_ok() {
                     self.set_attributes(attributes)?;
                 }
                 online_since = Instant::now();
+                patience *= 2;
             }
-            let _ = arrivals.recv_timeout(left.min(RETRY));
+            // Nothing tells when Windows takes the disk offline, so look each second.
+            let _ = arrivals.recv_timeout(left.min(Duration::from_secs(1)));
         }
     }
 
