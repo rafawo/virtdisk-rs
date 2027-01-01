@@ -13,18 +13,21 @@
 
 mod common;
 
+use std::io::Write;
+use std::os::windows::fs::FileExt;
 use std::os::windows::io::{AsHandle, AsRawHandle, BorrowedHandle};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use common::{Attached, GIB, MIB, MINUTE, Scratch, attach, is_admin, same_file};
+use common::{Attached, CompletionPort, GIB, MIB, MINUTE, Scratch, attach, is_admin, same_file};
 use virtdisk_rs::notify::{DISK_INTERFACE, DeviceNotification};
 use virtdisk_rs::{
     AttachFlags, CacheMode, DependencyFlags, DependencyQuery, Disk, DiskAttributes, FormatOptions,
     Guid, Partition, PartitionAttributes, ResizeFlags, SecurityDescriptor, VirtualDisk, Volume,
     all_volumes, backing_virtual_disk, codes, format_volume, storage_dependencies,
 };
+use winutils_rs::sync::Event;
 
 /// A new virtual disk of `size` bytes, which nothing has attached yet.
 fn new_disk(path: &Path, size: u64) -> VirtualDisk {
@@ -32,10 +35,11 @@ fn new_disk(path: &Path, size: u64) -> VirtualDisk {
 }
 
 /// The file system of a volume, and the volume's label.
-fn file_system(volume: &str) -> (String, String) {
+fn file_system(volume: &Path) -> (String, String) {
     use windows_sys::Win32::Storage::FileSystem::GetVolumeInformationW;
 
-    let root = winutils_rs::wide::argument(format!("{volume}\\")).unwrap();
+    // Windows wants the root folder here.
+    let root = winutils_rs::wide::argument(volume).unwrap();
     let (mut name, mut label) = ([0u16; 64], [0u16; 64]);
     // SAFETY: the path is NUL-terminated, and each buffer is as long as said.
     let ok = unsafe {
@@ -50,9 +54,31 @@ fn file_system(volume: &str) -> (String, String) {
             name.len() as u32,
         )
     };
-    assert_ne!(ok, 0, "{volume}: {}", std::io::Error::last_os_error());
+    assert_ne!(ok, 0, "{volume:?}: {}", std::io::Error::last_os_error());
     let [name, label] = [name, label].map(|text| winutils_rs::wide::from_wide_lossy(&text));
     (name, label)
+}
+
+/// Ends the use of a volume's file system, until somebody opens the volume again.
+fn dismount(volume: &Volume) {
+    use windows_sys::Win32::System::IO::DeviceIoControl;
+    use windows_sys::Win32::System::Ioctl::FSCTL_DISMOUNT_VOLUME;
+
+    let null = core::ptr::null_mut();
+    // SAFETY: the handle is open, and the control code takes no buffers.
+    let ok = unsafe {
+        DeviceIoControl(
+            volume.as_raw_handle(),
+            FSCTL_DISMOUNT_VOLUME,
+            null,
+            0,
+            null,
+            0,
+            &mut 0,
+            core::ptr::null_mut(),
+        )
+    };
+    assert_ne!(ok, 0, "{}", std::io::Error::last_os_error());
 }
 
 /// Who can do what with a device, as SDDL.
@@ -81,11 +107,10 @@ fn lists_volumes() {
     let volumes = all_volumes().unwrap();
     println!("volumes: {volumes:?}");
     assert!(!volumes.is_empty());
-    assert!(
-        volumes
-            .iter()
-            .all(|volume| volume.starts_with(r"\\?\Volume{") && !volume.ends_with('\\'))
-    );
+    for volume in &volumes {
+        let volume = volume.to_str().unwrap();
+        assert!(volume.starts_with(r"\\?\Volume{") && volume.ends_with(r"}\"));
+    }
 }
 
 #[test]
@@ -140,7 +165,7 @@ fn formats_and_expands_a_volume() {
         assert!(ntfs.bytes_per_cluster >= ntfs.bytes_per_sector && ntfs.bytes_per_sector >= 512);
         assert!(ntfs.free_clusters > 0 && ntfs.free_clusters < ntfs.total_clusters);
 
-        let backing = backing_virtual_disk(format!("{}\\", formatted.volume_path)).unwrap();
+        let backing = backing_virtual_disk(&formatted.volume_path).unwrap();
         println!("backing file: {backing:?}");
         assert!(backing.is_some_and(|file| same_file(&file, &path)));
 
@@ -254,7 +279,7 @@ fn finds_the_file_behind_a_differencing_disk() {
         let vhd = new_disk(&base, GIB);
         let _attached = attach(&vhd);
         let formatted = vhd.disk().unwrap().format("NTFS").unwrap();
-        std::fs::write(format!(r"{}\file.txt", formatted.volume_path), "x").unwrap();
+        std::fs::write(formatted.volume_path.join("file.txt"), "x").unwrap();
     }
     let child = scratch.path("child.vhdx");
     let vhd = VirtualDisk::create(&child).parent(&base).create().unwrap();
@@ -262,9 +287,9 @@ fn finds_the_file_behind_a_differencing_disk() {
     let disk = vhd.disk().unwrap();
     let volume = disk.bring_volume_online(MINUTE).unwrap();
 
-    // With a handle to the volume itself, to its root folder, and to a file.
-    for path in ["", r"\", r"\file.txt"] {
-        let backing = backing_virtual_disk(format!("{volume}{path}")).unwrap();
+    let device = volume.to_str().unwrap().trim_end_matches('\\');
+    for path in [device.as_ref(), volume.as_path(), &volume.join("file.txt")] {
+        let backing = backing_virtual_disk(path).unwrap();
         println!("behind {path:?}: {backing:?}");
         assert!(backing.is_some_and(|file| same_file(&file, &child)));
     }
@@ -303,7 +328,7 @@ fn attaches_one_partition_as_a_volume() {
         let _attached = attach(&vhd);
         let disk = vhd.disk().unwrap();
         let formatted = disk.format("NTFS").unwrap();
-        std::fs::write(format!(r"{}\file.txt", formatted.volume_path), "x").unwrap();
+        std::fs::write(formatted.volume_path.join("file.txt"), "x").unwrap();
         disk.gpt_layout().unwrap().partitions.pop().unwrap()
     };
     let range = partition.offset..partition.offset + partition.length;
@@ -331,6 +356,8 @@ fn attaches_one_partition_as_a_volume() {
 #[test]
 fn takes_a_handle_for_overlapped_io() {
     use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::System::IO::{DeviceIoControl, GetOverlappedResult, OVERLAPPED};
+    use windows_sys::Win32::System::Ioctl::IOCTL_DISK_GET_LENGTH_INFO;
 
     if !is_admin() {
         return;
@@ -346,11 +373,38 @@ fn takes_a_handle_for_overlapped_io() {
         .open(vhd.physical_path().unwrap())
         .unwrap();
     let disk = Disk::from_handle(device.into());
+    let port = CompletionPort::new(disk.as_handle());
     assert_eq!(disk.length().unwrap(), GIB);
     let (disk_id, data) = disk.create_data_partition().unwrap();
     let layout = disk.gpt_layout().unwrap();
     assert_eq!(layout.disk_id, disk_id);
     assert!(layout.partitions.contains(&data));
+
+    // The caller's port only gets the calls that the caller makes.
+    assert!(!port.got_one());
+    let event = Event::new(true, false).unwrap();
+    let mut call = OVERLAPPED {
+        hEvent: event.as_handle().as_raw_handle(),
+        ..Default::default()
+    };
+    let (mut length, mut returned) = (0u64, 0);
+    // SAFETY: the handle and the event are open, and the results stay where they
+    // are until the call is done.
+    unsafe {
+        DeviceIoControl(
+            disk.as_raw_handle(),
+            IOCTL_DISK_GET_LENGTH_INFO,
+            core::ptr::null(),
+            0,
+            (&raw mut length).cast(),
+            size_of_val(&length) as u32,
+            core::ptr::null_mut(),
+            &mut call,
+        );
+        GetOverlappedResult(disk.as_raw_handle(), &call, &mut returned, 1);
+    }
+    assert_eq!(length, GIB);
+    assert!(port.got_one());
 }
 
 #[test]
@@ -398,14 +452,14 @@ fn attaches_with_a_cache_mode() {
     let volume = {
         let _attached = Attached(&vhd);
         let formatted = vhd.disk().unwrap().format("NTFS").unwrap();
-        std::fs::write(format!(r"{}\file.txt", formatted.volume_path), "x").unwrap();
+        std::fs::write(formatted.volume_path.join("file.txt"), "x").unwrap();
         vhd.set_cache_mode(CacheMode::CACHE_METADATA).unwrap();
         formatted.volume_path
     };
     let _attached = attach(&vhd);
     let disk = vhd.disk().unwrap();
     assert_eq!(disk.bring_volume_online(MINUTE).unwrap(), volume);
-    let file = format!(r"{volume}\file.txt");
+    let file = volume.join("file.txt");
     assert_eq!(std::fs::read_to_string(file).unwrap(), "x");
 }
 
@@ -504,7 +558,7 @@ fn takes_a_disk_offline() {
     disk.set_attributes(both).unwrap();
     let formatted = disk.format("NTFS").unwrap();
     assert_eq!(disk.attributes().unwrap(), DiskAttributes::empty());
-    std::fs::write(format!(r"{}\file.txt", formatted.volume_path), "x").unwrap();
+    std::fs::write(formatted.volume_path.join("file.txt"), "x").unwrap();
 }
 
 /// They have the same IDs, but the volume of the second one gets another path.
@@ -519,7 +573,7 @@ fn attaches_two_copies_of_a_disk() {
     let formatted = {
         let _attached = attach(&vhd);
         let formatted = vhd.disk().unwrap().format("NTFS").unwrap();
-        std::fs::write(format!(r"{}\file.txt", formatted.volume_path), "x").unwrap();
+        std::fs::write(formatted.volume_path.join("file.txt"), "x").unwrap();
         formatted
     };
     drop(vhd);
@@ -533,7 +587,7 @@ fn attaches_two_copies_of_a_disk() {
     let disk = copy.disk().unwrap();
     let volume = disk.bring_volume_online(MINUTE).unwrap();
     assert_ne!(volume, formatted.volume_path);
-    let file = format!(r"{volume}\file.txt");
+    let file = volume.join("file.txt");
     assert_eq!(std::fs::read_to_string(file).unwrap(), "x");
     for vhd in [&vhd, &copy] {
         let disk = vhd.disk().unwrap();
@@ -553,7 +607,7 @@ fn attaches_read_only() {
     let formatted = {
         let _attached = attach(&vhd);
         let formatted = vhd.disk().unwrap().format("NTFS").unwrap();
-        std::fs::write(format!(r"{}\file.txt", formatted.volume_path), "x").unwrap();
+        std::fs::write(formatted.volume_path.join("file.txt"), "x").unwrap();
         formatted
     };
     drop(vhd);
@@ -568,7 +622,7 @@ fn attaches_read_only() {
     println!("open to write: {:?}", vhd.disk());
     println!("open the volume to write: {:?}", Volume::open(&volume));
     println!("online: {:?}", disk.bring_volume_online(MINUTE));
-    let file = format!(r"{volume}\file.txt");
+    let file = volume.join("file.txt");
     assert_eq!(std::fs::read_to_string(&file).unwrap(), "x");
     let error = std::fs::write(&file, "y").unwrap_err();
     println!("writing a file: {error}");
@@ -597,7 +651,7 @@ fn formats_with_every_file_system() {
             .cluster_size(cluster_size);
         let volume = disk.format_with(&options).unwrap().volume_path;
         assert_eq!(file_system(&volume), (name.into(), "DATA".into()));
-        let file = format!(r"{volume}\file.txt");
+        let file = volume.join("file.txt");
         std::fs::write(&file, "x").unwrap();
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "x");
         let ntfs = Volume::open(&volume).unwrap().ntfs_info();
@@ -620,7 +674,7 @@ fn eventually(mut done: impl FnMut() -> bool) -> bool {
 }
 
 /// A new volume, which isn't formatted yet, and offline if automount is off.
-fn unformatted_volume(disk: &Disk, length: u64) -> String {
+fn unformatted_volume(disk: &Disk, length: u64) -> PathBuf {
     disk.initialize_gpt(None).unwrap();
     let partition = Partition::new(Partition::BASIC_DATA, MIB, length).unwrap();
     disk.set_partitions(std::slice::from_ref(&partition))
@@ -639,7 +693,7 @@ fn labels_of_a_volume() {
     let vhd = new_disk(&scratch.path("disk.vhdx"), 10 * GIB);
     let _attached = attach(&vhd);
     let volume = unformatted_volume(&vhd.disk().unwrap(), 9 * GIB);
-    let file = format!(r"{volume}\file.txt");
+    let file = volume.join("file.txt");
     let long = r#""*+,./:;<=>?[\]|äé中😀 up to 32ß€"#;
     for (name, label, refused) in [
         ("NTFS", long, ["\u{1f}"; 2]),
@@ -701,14 +755,14 @@ fn says_why_a_format_fails() {
 
     // A file that is open keeps the volume from being formatted.
     format_volume(&volume, &ntfs()).unwrap();
-    let file = format!(r"{volume}\file.txt");
+    let file = volume.join("file.txt");
     let open = std::fs::File::create(&file).unwrap();
     let error = format_volume(&volume, &FormatOptions::new("NTFS").attempts(1)).unwrap_err();
     println!("a volume in use: {error:?}");
     assert_eq!(error.code(), codes::ERROR_SHARING_VIOLATION, "{error:?}");
-    assert!(Path::new(&file).exists());
+    assert!(file.exists());
     format_volume(&volume, &ntfs()).unwrap();
-    assert!(!Path::new(&file).exists());
+    assert!(!file.exists());
     drop(open);
 }
 
@@ -755,7 +809,7 @@ fn expands_an_attached_disk() {
     let _attached = attach(&vhd);
     let disk = vhd.disk().unwrap();
     let volume = disk.format("NTFS").unwrap().volume_path;
-    let _open = std::fs::File::create(format!(r"{volume}\file.txt")).unwrap();
+    let _open = std::fs::File::create(volume.join("file.txt")).unwrap();
     vhd.resize(2 * GIB, ResizeFlags::empty()).unwrap();
     assert_eq!(vhd.size().unwrap().virtual_size, 2 * GIB);
     assert!(disk.expand_volume().unwrap());
@@ -815,7 +869,7 @@ fn takes_a_volume_offline() {
     let vhd = new_disk(&scratch.path("disk.vhdx"), GIB);
     let _attached = attach(&vhd);
     let path = vhd.disk().unwrap().format("NTFS").unwrap().volume_path;
-    let file = format!(r"{path}\file.txt");
+    let file = path.join("file.txt");
     std::fs::write(&file, "x").unwrap();
     let online = || Volume::open(&path).unwrap().is_online().unwrap();
     assert!(online());
@@ -828,7 +882,58 @@ fn takes_a_volume_offline() {
     assert_eq!(std::fs::read_to_string(&file).unwrap(), "x");
 }
 
-/// A file on a share is found too.
+/// Who opens a volume while it's offline, such as a virus scanner, gets it without
+/// its file system, and keeps it that way for everybody.
+#[test]
+fn brings_a_volume_online_that_others_have_open() {
+    if !is_admin() {
+        return;
+    }
+    let scratch = Scratch::new("volume-open");
+    let vhd = new_disk(&scratch.path("disk.vhdx"), GIB);
+    let _attached = attach(&vhd);
+    let disk = vhd.disk().unwrap();
+    let path = disk.format("NTFS").unwrap().volume_path;
+    let file = path.join("file.txt");
+    let mut created = std::fs::File::create(&file).unwrap();
+    created.write_all(b"x").unwrap();
+    // Nothing can be written back any more once the volume is offline.
+    created.sync_all().unwrap();
+    drop(created);
+    for at_once in [false, true] {
+        // As a new volume is without automount.
+        let volume = Volume::open(&path).unwrap();
+        volume.set_offline().unwrap();
+        dismount(&volume);
+        drop(volume);
+        let other = Volume::open_read_only(&path).unwrap();
+        let error = std::fs::read_to_string(&file).unwrap_err();
+        println!("while it's offline: {error}");
+        let volume = Volume::open(&path).unwrap();
+        assert!(!volume.is_online().unwrap());
+        match at_once {
+            true => assert_eq!(disk.bring_volume_online(MINUTE).unwrap(), path),
+            false => volume.set_online().unwrap(),
+        }
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "x");
+        assert_eq!(file_system(&path).0, "NTFS");
+        for volume in [other, volume] {
+            let (online, ntfs) = (volume.is_online(), volume.ntfs_info());
+            println!("a handle from before: online: {online:?}, {ntfs:?}");
+        }
+        assert!(Volume::open(&path).unwrap().ntfs_info().is_ok());
+    }
+    // One with a file system keeps it, and files that are open can still be used.
+    let open = std::fs::File::open(&file).unwrap();
+    let volume = Volume::open(&path).unwrap();
+    volume.set_offline().unwrap();
+    volume.set_online().unwrap();
+    assert_eq!(open.seek_read(&mut [0; 8], 0).unwrap(), 1);
+}
+
+/// A file on a share is found too. Windows gives its volume if the share is on
+/// this computer, but only the path on the share to a handle without any rights
+/// to the volume's device.
 #[test]
 fn finds_the_file_on_a_share() {
     if !is_admin() {
@@ -844,16 +949,20 @@ fn finds_the_file_on_a_share() {
     let vhd = VirtualDisk::open(&share).open().unwrap();
     let _attached = attach(&vhd);
     let volume = vhd.disk().unwrap().format("NTFS").unwrap().volume_path;
-    let folder = std::fs::File::open(format!("{volume}\\")).ok();
-    println!("folder: {folder:?}");
-    let volume_handle = Volume::open(&volume).unwrap();
-    let dependencies =
-        storage_dependencies(volume_handle.as_handle(), DependencyQuery::HOST_VOLUMES);
-    println!("dependencies: {dependencies:?}");
-    let backing = backing_virtual_disk(&volume).unwrap().unwrap();
-    println!("backing file: {}", backing.display());
-    assert!(backing.exists());
-    assert!(same_file(&backing, &share));
+    std::fs::write(volume.join("file.txt"), "x").unwrap();
+    let file = std::fs::File::open(volume.join("file.txt")).unwrap();
+    let device = Volume::open(&volume).unwrap();
+    for handle in [device.as_handle(), file.as_handle()] {
+        let dependencies = storage_dependencies(handle, DependencyQuery::HOST_VOLUMES);
+        println!("dependencies: {dependencies:?}");
+    }
+    let device = PathBuf::from(volume.to_str().unwrap().trim_end_matches('\\'));
+    for path in [volume, device] {
+        let backing = backing_virtual_disk(&path).unwrap().unwrap();
+        println!("the file behind {}: {}", path.display(), backing.display());
+        assert!(backing.exists());
+        assert!(same_file(&backing, &share));
+    }
 }
 
 /// The files of an ISO image are on a volume of their own.
@@ -876,13 +985,13 @@ fn finds_the_volume_of_an_iso_image() {
     println!("attributes: {:?}", disk.attributes());
     println!("length: {:?}", disk.length());
     let volume = disk.wait_for_volume(MINUTE).unwrap();
-    println!("volume: {volume}");
+    println!("volume: {}", volume.display());
     assert_eq!(disk.volumes().unwrap(), std::slice::from_ref(&volume));
     println!("online: {:?}", disk.bring_volume_online(MINUTE));
     assert_eq!(file_system(&volume), ("CDFS".into(), "TEST".into()));
-    let file = std::fs::read(format!(r"{volume}\FILE.TXT")).unwrap();
-    assert_eq!(file, b"hello");
-    let backing = backing_virtual_disk(format!(r"{volume}\FILE.TXT"));
+    let file = volume.join("FILE.TXT");
+    assert_eq!(std::fs::read(&file).unwrap(), b"hello");
+    let backing = backing_virtual_disk(&file);
     println!("backing file: {backing:?}");
     println!("format: {:?}", disk.format("NTFS"));
 }

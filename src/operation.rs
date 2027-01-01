@@ -13,13 +13,18 @@ use std::os::windows::io::{AsHandle, AsRawHandle, BorrowedHandle, FromRawHandle,
 use std::ptr::NonNull;
 use std::time::Duration;
 
-use windows_sys::Win32::Foundation::{ERROR_IO_PENDING, ERROR_SUCCESS, HANDLE, WIN32_ERROR};
+use windows_sys::Win32::Foundation::{
+    DuplicateHandle, ERROR_IO_PENDING, ERROR_SUCCESS, HANDLE, WIN32_ERROR,
+};
+use windows_sys::Win32::Storage::FileSystem::SYNCHRONIZE;
 use windows_sys::Win32::Storage::Vhd as sys;
 use windows_sys::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
+use windows_sys::Win32::System::Threading::GetCurrentProcess;
 use winerror_rs::{Error, Result, codes};
 use winutils_rs::sync::{Event, Wait};
 
 use crate::disk::VirtualDisk;
+use crate::ioctl::overlapped;
 use crate::sys::check;
 use crate::types::Progress;
 
@@ -132,11 +137,11 @@ impl<T> Operation<T> {
         self.pending.cancel()
     }
 
-    /// The event that Windows sets once the operation has finished, for
-    /// functions that wait for several things at once, such as
-    /// `WaitForMultipleObjects`.
+    /// An event that is set once the operation has finished, for functions that
+    /// wait for several things at once, such as `WaitForMultipleObjects`. This
+    /// handle can only be waited for.
     pub fn event(&self) -> BorrowedHandle<'_> {
-        self.pending.event.as_handle()
+        self.pending.waitable.as_handle()
     }
 }
 
@@ -148,8 +153,27 @@ struct Pending {
     /// time: only use raw pointers.
     memory: NonNull<Memory<dyn Any>>,
     event: Event,
+    /// The same event, for the caller. If anyone else could set it, the memory
+    /// would be freed while the system still uses it.
+    waitable: OwnedHandle,
     /// How the operation ended, once that is known.
     result: Option<Result<()>>,
+}
+
+/// Another handle to `event`, which can only be waited for.
+fn waitable(event: &Event) -> Result<OwnedHandle> {
+    let mut handle: HANDLE = core::ptr::null_mut();
+    // SAFETY: the event is open, and a handle of this process.
+    let ok = unsafe {
+        let process = GetCurrentProcess();
+        let event = event.as_handle().as_raw_handle();
+        DuplicateHandle(process, event, process, &mut handle, SYNCHRONIZE, 0, 0)
+    };
+    if ok == 0 {
+        return Err(Error::from_last_error());
+    }
+    // SAFETY: DuplicateHandle made a new handle, which nothing else owns.
+    Ok(unsafe { OwnedHandle::from_raw_handle(handle) })
 }
 
 /// What the system uses while an operation runs. It is on the heap, so that it
@@ -175,12 +199,9 @@ impl Pending {
         start: impl FnOnce(&P, *mut OVERLAPPED) -> (HANDLE, WIN32_ERROR),
     ) -> Result<Self> {
         let event = Event::new(true, false)?;
-        let overlapped = OVERLAPPED {
-            hEvent: event.as_handle().as_raw_handle(),
-            ..Default::default()
-        };
+        let waitable = waitable(&event)?;
         let memory = NonNull::from(Box::leak(Box::new(Memory {
-            overlapped,
+            overlapped: overlapped(&event),
             parameters,
         })));
         // SAFETY: the memory is valid until `Pending` frees it. The system only
@@ -191,13 +212,15 @@ impl Pending {
         };
         let result = match code {
             ERROR_IO_PENDING => None,
-            ERROR_SUCCESS => Some(Ok(())),
+            // Windows may not have set the event then.
+            ERROR_SUCCESS => Some(event.set()),
             code => Some(Err(Error::from_win32(code))),
         };
         let pending = Self {
             disk,
             memory,
             event,
+            waitable,
             result,
         };
         match &pending.result {

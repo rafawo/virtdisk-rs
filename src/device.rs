@@ -9,6 +9,7 @@
 //! Disks and volumes: the devices an attached virtual disk shows up as.
 
 use core::mem::offset_of;
+use std::ffi::OsString;
 use std::os::windows::io::{AsHandle, AsRawHandle, OwnedHandle};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
@@ -17,19 +18,21 @@ use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::{ERROR_NO_MORE_FILES, HANDLE, INVALID_HANDLE_VALUE};
 use windows_sys::Win32::Storage::FileSystem::{
     FILE_ATTRIBUTE_NORMAL, FILE_DEVICE_DISK, FILE_FLAG_NO_BUFFERING, FindFirstVolumeW,
-    FindNextVolumeW, FindVolumeClose, IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS,
-    IOCTL_VOLUME_IS_OFFLINE, IOCTL_VOLUME_OFFLINE, IOCTL_VOLUME_ONLINE, PARTITION_BASIC_DATA_GUID,
-    PARTITION_MSFT_RECOVERY_GUID, PARTITION_MSFT_RESERVED_GUID, PARTITION_SYSTEM_GUID,
+    FindNextVolumeW, FindVolumeClose, GetVolumeInformationByHandleW,
+    IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS, IOCTL_VOLUME_IS_OFFLINE, IOCTL_VOLUME_OFFLINE,
+    IOCTL_VOLUME_ONLINE, PARTITION_BASIC_DATA_GUID, PARTITION_MSFT_RECOVERY_GUID,
+    PARTITION_MSFT_RESERVED_GUID, PARTITION_SYSTEM_GUID,
 };
 use windows_sys::Win32::System::Ioctl::{
     CREATE_DISK, CREATE_DISK_0, CREATE_DISK_GPT, DISK_EXTENT, DISK_GROW_PARTITION,
-    DRIVE_LAYOUT_INFORMATION_EX, FSCTL_EXTEND_VOLUME, FSCTL_GET_NTFS_VOLUME_DATA,
-    GET_DISK_ATTRIBUTES, GET_LENGTH_INFORMATION, IOCTL_DISK_CREATE_DISK,
-    IOCTL_DISK_GET_DISK_ATTRIBUTES, IOCTL_DISK_GET_DRIVE_LAYOUT_EX, IOCTL_DISK_GET_LENGTH_INFO,
-    IOCTL_DISK_GROW_PARTITION, IOCTL_DISK_SET_DISK_ATTRIBUTES, IOCTL_DISK_SET_DRIVE_LAYOUT_EX,
-    IOCTL_DISK_UPDATE_PROPERTIES, IOCTL_STORAGE_GET_DEVICE_NUMBER, NTFS_VOLUME_DATA_BUFFER,
-    PARTITION_INFORMATION_EX, PARTITION_INFORMATION_EX_0, PARTITION_INFORMATION_GPT,
-    PARTITION_STYLE_GPT, SET_DISK_ATTRIBUTES, STORAGE_DEVICE_NUMBER, VOLUME_DISK_EXTENTS,
+    DRIVE_LAYOUT_INFORMATION_EX, FSCTL_DISMOUNT_VOLUME, FSCTL_EXTEND_VOLUME,
+    FSCTL_GET_NTFS_VOLUME_DATA, GET_DISK_ATTRIBUTES, GET_LENGTH_INFORMATION,
+    IOCTL_DISK_CREATE_DISK, IOCTL_DISK_GET_DISK_ATTRIBUTES, IOCTL_DISK_GET_DRIVE_LAYOUT_EX,
+    IOCTL_DISK_GET_LENGTH_INFO, IOCTL_DISK_GROW_PARTITION, IOCTL_DISK_SET_DISK_ATTRIBUTES,
+    IOCTL_DISK_SET_DRIVE_LAYOUT_EX, IOCTL_DISK_UPDATE_PROPERTIES, IOCTL_STORAGE_GET_DEVICE_NUMBER,
+    NTFS_VOLUME_DATA_BUFFER, PARTITION_INFORMATION_EX, PARTITION_INFORMATION_EX_0,
+    PARTITION_INFORMATION_GPT, PARTITION_STYLE_GPT, SET_DISK_ATTRIBUTES, STORAGE_DEVICE_NUMBER,
+    VOLUME_DISK_EXTENTS,
 };
 use winerror_rs::{Error, HResult, Result, codes};
 use winutils_rs::guid::Guid;
@@ -52,6 +55,9 @@ const RESERVED_PARTITION_BYTES: u64 = 128 << 20;
 const FIRST_PARTITION_OFFSET: u64 = 1 << 20;
 /// How long the volumes of a disk get to show up.
 const VOLUME_TIMEOUT: Duration = Duration::from_secs(60);
+/// Asks a volume for the name of its device. It's in `mountmgr.h`, and not in
+/// windows-sys.
+const IOCTL_MOUNTDEV_QUERY_DEVICE_NAME: u32 = 0x004D_0008;
 
 /// An open disk device, such as `\\.\PhysicalDrive2`, or the CD drive of an
 /// attached ISO image, such as `\\.\CDROM1`. The handle closes on drop.
@@ -67,7 +73,7 @@ const VOLUME_TIMEOUT: Duration = Duration::from_secs(60);
 /// vhd.attach().flags(AttachFlags::NO_DRIVE_LETTER).attach()?;
 /// let disk = vhd.disk()?;
 /// let formatted = disk.format("NTFS")?;
-/// println!("formatted {}", formatted.volume_path);
+/// std::fs::write(formatted.volume_path.join("hello.txt"), "hello")?;
 /// # Ok(())
 /// # }
 /// ```
@@ -80,8 +86,8 @@ pub struct Disk {
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub struct FormattedVolume {
-    /// The volume's path, `\\?\Volume{..}` without a trailing backslash.
-    pub volume_path: String,
+    /// The path of the volume, as [`Disk::volumes`] has it.
+    pub volume_path: PathBuf,
     /// The GPT disk ID.
     pub disk_id: Guid,
     /// The GPT ID of the data partition.
@@ -297,21 +303,25 @@ impl Disk {
         self.set_attributes(DiskAttributes::empty())
     }
 
-    /// The paths (`\\?\Volume{..}`, without a trailing backslash) of the
-    /// volumes on this disk, also of those that go over several disks.
-    pub fn volumes(&self) -> Result<Vec<String>> {
+    /// The paths of the volumes on this disk, also of those that go over several
+    /// disks.
+    ///
+    /// Each is the volume's root folder, `\\?\Volume{..}\`. Without the last
+    /// backslash, it would be the volume's device, which has no files. The
+    /// functions here that take a volume, such as [`Volume::open`], accept both.
+    pub fn volumes(&self) -> Result<Vec<PathBuf>> {
         self.volumes_at(None)
     }
 
     /// The path of the volume on `partition`, or `None` if it doesn't show up as
     /// one.
-    pub fn volume_on(&self, partition: &Partition) -> Result<Option<String>> {
+    pub fn volume_on(&self, partition: &Partition) -> Result<Option<PathBuf>> {
         let volumes = self.volumes_at(Some(partition.offset))?;
         Ok(volumes.into_iter().next())
     }
 
     /// The volumes on this disk, or only the one on the partition at `offset`.
-    fn volumes_at(&self, offset: Option<u64>) -> Result<Vec<String>> {
+    fn volumes_at(&self, offset: Option<u64>) -> Result<Vec<PathBuf>> {
         let device = device_number(self.raw())?;
         let is_here = |volume: HANDLE| match device {
             (FILE_DEVICE_DISK, number) => extents(volume).is_ok_and(|extents| {
@@ -325,7 +335,7 @@ impl Disk {
         let mut volumes = all_volumes()?;
         volumes.retain(|volume| {
             // The ones that can't be opened aren't on this disk.
-            open_device(volume.as_ref(), 0, FILE_ATTRIBUTE_NORMAL)
+            open_device(volume, 0, FILE_ATTRIBUTE_NORMAL)
                 .is_ok_and(|volume| is_here(volume.as_raw_handle()))
         });
         Ok(volumes)
@@ -339,13 +349,13 @@ impl Disk {
     /// This only waits. The volumes of a disk that is offline never show up, and
     /// Windows can lose those of one that is online:
     /// [`bring_volume_online`](Self::bring_volume_online) sees to that too.
-    pub fn wait_for_volume(&self, timeout: Duration) -> Result<String> {
+    pub fn wait_for_volume(&self, timeout: Duration) -> Result<PathBuf> {
         self.wait_for(timeout, false, || Ok(self.volumes()?.into_iter().next()))
     }
 
     /// Like [`wait_for_volume`](Self::wait_for_volume), for the volume on
     /// `partition`.
-    pub fn wait_for_volume_on(&self, partition: &Partition, timeout: Duration) -> Result<String> {
+    pub fn wait_for_volume_on(&self, partition: &Partition, timeout: Duration) -> Result<PathBuf> {
         self.wait_for(timeout, false, || self.volume_on(partition))
     }
 
@@ -362,7 +372,7 @@ impl Disk {
     /// To do it step by step, call [`set_online`](Self::set_online), then
     /// [`wait_for_volume_on`](Self::wait_for_volume_on), and then
     /// [`Volume::set_online`].
-    pub fn bring_volume_online(&self, timeout: Duration) -> Result<String> {
+    pub fn bring_volume_online(&self, timeout: Duration) -> Result<PathBuf> {
         let volume = self.wait_for(timeout, true, || Ok(self.volumes()?.into_iter().next()))?;
         Volume::open(&volume)?.set_online()?;
         Ok(volume)
@@ -374,8 +384,8 @@ impl Disk {
         &self,
         timeout: Duration,
         online: bool,
-        find: impl Fn() -> Result<Option<String>>,
-    ) -> Result<String> {
+        find: impl Fn() -> Result<Option<PathBuf>>,
+    ) -> Result<PathBuf> {
         // Most volumes take a tenth of this.
         const PATIENCE: Duration = Duration::from_secs(2);
         let (sender, arrivals) = mpsc::channel();
@@ -805,9 +815,9 @@ impl Volume {
 
     /// Brings the volume online, so that the files on it can be used.
     ///
-    /// Windows doesn't mount the file system while there is still a handle from
-    /// before, such as this `Volume`. So drop it, and open the volume again for
-    /// [`ntfs_info`](Self::ntfs_info) or [`extend`](Self::extend):
+    /// A handle from before, such as this `Volume`, stays without the file
+    /// system. So open the volume again for [`ntfs_info`](Self::ntfs_info) or
+    /// [`extend`](Self::extend):
     ///
     /// ```no_run
     /// # fn example(path: &str) -> virtdisk_rs::Result<()> {
@@ -819,7 +829,71 @@ impl Volume {
     /// # }
     /// ```
     pub fn set_online(&self) -> Result<()> {
-        self.control(IOCTL_VOLUME_ONLINE)
+        let was_online = self.is_online()?;
+        self.control(IOCTL_VOLUME_ONLINE)?;
+        if !was_online {
+            // The volume is online, whatever comes of this.
+            let _ = self.look_for_file_system();
+        }
+        Ok(())
+    }
+
+    /// Makes Windows look for the file system of a volume that just came online.
+    ///
+    /// Whoever opens a volume that is offline gets it without its file system, and
+    /// then so does everybody until the last of these handles is closed, also once
+    /// the volume is online. Other programs have some too, such as those that look at
+    /// each new volume. A dismount ends this at once, but only through a handle from
+    /// after the volume came online: through an older one it makes things worse, as
+    /// nobody can open the volume any more until that handle is closed.
+    fn look_for_file_system(&self) -> Result<()> {
+        let volume = Self::open(self.device_path()?)?;
+        if volume.is_raw() {
+            volume.control(FSCTL_DISMOUNT_VOLUME)?;
+        }
+        Ok(())
+    }
+
+    /// A path that opens the volume again.
+    fn device_path(&self) -> Result<PathBuf> {
+        // A MOUNTDEV_NAME: the name's length in bytes, then the name.
+        let mut buffer = [0u16; 256];
+        let output = (buffer.as_mut_ptr().cast(), size_of_val(&buffer));
+        // SAFETY: the buffer is writable for its length, and everything in a
+        // MOUNTDEV_NAME has 16 bits.
+        unsafe {
+            ioctl::raw(
+                self.raw(),
+                IOCTL_MOUNTDEV_QUERY_DEVICE_NAME,
+                NONE_IN,
+                output,
+            )
+        }?;
+        let [length, name @ ..] = &buffer;
+        let name = &name[..name.len().min(usize::from(*length) / 2)];
+        let mut path = OsString::from(r"\\?\GLOBALROOT");
+        path.push(wide::os_from_wide(name));
+        Ok(path.into())
+    }
+
+    /// Whether this is a volume without a file system, or from before it had one.
+    fn is_raw(&self) -> bool {
+        let mut name = [0; 16];
+        // SAFETY: the handle is open, the name's buffer as long as said, and
+        // nothing else is asked for.
+        let known = unsafe {
+            GetVolumeInformationByHandleW(
+                self.raw(),
+                core::ptr::null_mut(),
+                0,
+                core::ptr::null_mut(),
+                core::ptr::null_mut(),
+                core::ptr::null_mut(),
+                name.as_mut_ptr(),
+                name.len() as u32,
+            )
+        };
+        known != 0 && wide::from_wide_lossy(&name) == "RAW"
     }
 
     /// Takes the volume offline, until [`set_online`](Self::set_online): Windows
@@ -879,9 +953,8 @@ fn extents(volume: HANDLE) -> Result<Vec<VolumeExtent>> {
     }
 }
 
-/// The paths of every volume in the system (`\\?\Volume{..}`, without a
-/// trailing backslash).
-pub fn all_volumes() -> Result<Vec<String>> {
+/// The paths of every volume in the system, as [`Disk::volumes`] has them.
+pub fn all_volumes() -> Result<Vec<PathBuf>> {
     let mut name = [0u16; 64];
     // SAFETY: the buffer is writable for its length.
     let find = unsafe { FindFirstVolumeW(name.as_mut_ptr(), name.len() as u32) };
@@ -898,8 +971,7 @@ pub fn all_volumes() -> Result<Vec<String>> {
     let find = Find(find);
     let mut volumes = Vec::new();
     loop {
-        let volume = wide::from_wide_lossy(&name);
-        volumes.push(volume.trim_end_matches('\\').to_owned());
+        volumes.push(wide::os_from_wide(&name).into());
         // SAFETY: the handle is open and the buffer is writable.
         if unsafe { FindNextVolumeW(find.0, name.as_mut_ptr(), name.len() as u32) } == 0 {
             let error = Error::from_last_error();
@@ -1031,17 +1103,9 @@ pub fn backing_virtual_disk(path: impl AsRef<Path>) -> Result<Option<PathBuf>> {
     let attached = dependencies
         .iter()
         .find(|dependency| !dependency.flags.contains(DependencyFlags::PARENT));
+    // Without a volume, this is a file's whole path on a share.
     Ok(attached.map(|dependency| {
         let file = &dependency.dependent_volume_relative_path;
-        let volume = &dependency.host_volume_name;
-        if volume.is_empty() {
-            return file.clone();
-        }
-        let mut path = PathBuf::from(volume).into_os_string();
-        if !file.as_os_str().as_encoded_bytes().starts_with(b"\\") {
-            path.push("\\");
-        }
-        path.push(file);
-        path.into()
+        dependency.host_volume_name.join(file)
     }))
 }

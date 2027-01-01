@@ -71,6 +71,18 @@ pub(crate) fn open_file(path: &Path) -> Result<OwnedHandle> {
         .map_err(|error| error.context(format_args!("opening {}", path.display())))
 }
 
+/// What a call in the background needs: it sets `event` once it's done.
+///
+/// The event's lowest bit keeps the call out of the completion port that the
+/// handle may belong to. Whoever lent us the handle wouldn't know this call.
+pub(crate) fn overlapped(event: &Event) -> OVERLAPPED {
+    let event = event.as_handle().as_raw_handle();
+    OVERLAPPED {
+        hEvent: event.map_addr(|handle| handle | 1),
+        ..Default::default()
+    }
+}
+
 /// Sends `code` with raw input and output buffers and returns the bytes
 /// written to the output.
 ///
@@ -92,10 +104,7 @@ pub(crate) unsafe fn raw(
     // The handle may have been opened for overlapped I/O, and then the call
     // can return before the device is done with the buffers.
     let event = Event::new(true, false)?;
-    let mut overlapped = OVERLAPPED {
-        hEvent: event.as_handle().as_raw_handle(),
-        ..Default::default()
-    };
+    let mut overlapped = overlapped(&event);
     let overlapped = &raw mut overlapped;
     let mut returned = 0u32;
     // SAFETY: the caller promised the buffers are valid and match the IOCTL.
