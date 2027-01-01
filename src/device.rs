@@ -336,7 +336,8 @@ impl Disk {
     /// [`wait_for_volume_on`](Self::wait_for_volume_on) waits for the one on a
     /// given partition.
     ///
-    /// This only waits. The volumes of a disk that is offline never show up:
+    /// This only waits. The volumes of a disk that is offline never show up, and
+    /// Windows can lose those of one that is online:
     /// [`bring_volume_online`](Self::bring_volume_online) sees to that too.
     pub fn wait_for_volume(&self, timeout: Duration) -> Result<String> {
         self.wait_for(timeout, false, || Ok(self.volumes()?.into_iter().next()))
@@ -352,6 +353,11 @@ impl Disk {
     /// volume is there, and returns its path. If the disk has several, it's any
     /// of them.
     ///
+    /// Windows Server 2022 loses the volumes of some disks, if others with the
+    /// same ID come or go at the same time, such as the children of one parent. So
+    /// if none shows up for 5 seconds, this takes the disk offline and online
+    /// again, which brings them back.
+    ///
     /// To do it step by step, call [`set_online`](Self::set_online), then
     /// [`wait_for_volume_on`](Self::wait_for_volume_on), and then
     /// [`Volume::set_online`].
@@ -361,8 +367,8 @@ impl Disk {
         Ok(volume)
     }
 
-    /// Waits for what `find` looks for, and keeps the disk online meanwhile if
-    /// `online`.
+    /// Waits for what `find` looks for. If `online`, this keeps the disk online
+    /// meanwhile, and brings back volumes that Windows lost.
     fn wait_for(
         &self,
         timeout: Duration,
@@ -378,6 +384,7 @@ impl Disk {
                 }
             })?;
         let start = Instant::now();
+        let mut online_since = start;
         loop {
             let volume = find()?;
             // After that: the volumes of a disk that goes offline are still
@@ -395,10 +402,19 @@ impl Disk {
                 };
                 return Err(Error::with_detail(codes::ERROR_TIMEOUT, detail));
             }
-            // Again each time: Windows can still be deciding about a disk that
-            // was just attached, and take it offline after this.
             if online && offline {
+                // Again each time: Windows can still be deciding about a disk that
+                // was just attached, and take it offline after this.
                 self.set_online()?;
+                online_since = Instant::now();
+            } else if online && online_since.elapsed() >= RETRY {
+                // The partitions are there, but not their volumes. Waiting longer
+                // doesn't help then, nor does another `set_online` alone.
+                let hidden = attributes | DiskAttributes::OFFLINE;
+                if self.set_attributes(hidden).is_ok() {
+                    self.set_attributes(attributes)?;
+                }
+                online_since = Instant::now();
             }
             let _ = arrivals.recv_timeout(left.min(RETRY));
         }

@@ -469,6 +469,12 @@ fn takes_a_disk_offline() {
     let vhd = new_disk(&scratch.path("disk.vhdx"), GIB);
     let _attached = attach(&vhd);
     let disk = vhd.disk().unwrap();
+    // It has no volume yet. Looking for one also takes it offline for a moment.
+    let error = disk.bring_volume_online(Duration::from_secs(7));
+    let error = error.unwrap_err();
+    assert_eq!(error.code(), codes::ERROR_TIMEOUT);
+    assert!(!error.detail().unwrap().contains("offline"), "{error:?}");
+    assert_eq!(disk.attributes().unwrap(), DiskAttributes::empty());
     let formatted = disk.format("NTFS").unwrap();
     assert_eq!(disk.attributes().unwrap(), DiskAttributes::empty());
 
