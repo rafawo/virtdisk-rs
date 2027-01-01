@@ -10,23 +10,44 @@
 
 use core::ffi::c_void;
 use std::path::Path;
-use std::sync::Mutex;
-use std::sync::mpsc::{self, Sender};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
-use windows_sys::Win32::Foundation::ERROR_GEN_FAILURE;
-use winerror_rs::{Error, Result, codes};
+use windows_sys::Win32::Foundation::ERROR_IO_DEVICE;
+use winerror_rs::{Error, HResult, Result, codes};
 use winutils_rs::library::Library;
+use winutils_rs::wide;
 
-use crate::sys::{wide_device, wide_str};
+use crate::device::Volume;
+use crate::sys::wide_device;
 
 // The fmifs.dll values this module uses.
 const FM_MEDIA_FIXED: u32 = 12;
-const FMIFS_FINISHED: u32 = 11;
 const FMIFS_FORMAT_QUICK: u32 = 0x0000_0001;
 const FMIFS_FORMAT_FORCE: u32 = 0x0000_0004;
 const FMIFS_FORMAT_SHORT_NAMES_DISABLE: u32 = 0x0000_0040;
 const FMIFS_FORMAT_TXF_DISABLE: u32 = 0x0000_2000;
+
+// The packets that FormatEx2 sends to its callback.
+const FMIFS_INCOMPATIBLE_FILE_SYSTEM: u32 = 3;
+const FMIFS_ACCESS_DENIED: u32 = 6;
+const FMIFS_MEDIA_WRITE_PROTECTED: u32 = 7;
+const FMIFS_CANT_LOCK: u32 = 8;
+const FMIFS_CANT_QUICK_FORMAT: u32 = 9;
+const FMIFS_IO_ERROR: u32 = 10;
+const FMIFS_FINISHED: u32 = 11;
+const FMIFS_BAD_LABEL: u32 = 12;
+const FMIFS_CLUSTER_SIZE_TOO_SMALL: u32 = 16;
+const FMIFS_CLUSTER_SIZE_TOO_BIG: u32 = 17;
+const FMIFS_VOLUME_TOO_SMALL: u32 = 18;
+const FMIFS_VOLUME_TOO_BIG: u32 = 19;
+const FMIFS_NO_MEDIA_IN_DEVICE: u32 = 20;
+const FMIFS_CLUSTERS_COUNT_BEYOND_32_BITS: u32 = 21;
+const FMIFS_DEVICE_OFFLINE: u32 = 24;
+const FMIFS_FORMAT_HARDWARE_FAILURE: u32 = 31;
+const FMIFS_CLUSTER_SIZE_ILLEGAL: u32 = 35;
+const FMIFS_CLUSTER_SIZE_SECTOR_SIZE_MISMATCH: u32 = 36;
 
 #[repr(C)]
 struct FormatEx2Param {
@@ -75,113 +96,304 @@ type FormatEx2 = unsafe extern "system" fn(
     callback: Callback,
 );
 
-/// How to format a volume. The defaults are a quick format with no label,
-/// without short names or transactional NTFS, even if the volume is in use.
+/// How to format a volume: by default quickly, with no label, and without the
+/// short names and the transactions of NTFS.
 #[derive(Clone, Debug)]
+#[must_use = "nothing is formatted until this is given to a function that does"]
 pub struct FormatOptions {
-    /// The file system: `"NTFS"`, `"ReFS"`, `"FAT32"` or `"exFAT"`.
-    pub file_system: String,
-    /// The volume label.
-    pub label: String,
-    /// The cluster size in bytes, or 0 for the file system's default.
-    pub cluster_size: u32,
-    /// A quick format, which doesn't scan for bad sectors.
-    pub quick: bool,
-    /// Disable 8.3 short names.
-    pub disable_short_names: bool,
-    /// Disable transactional NTFS.
-    pub disable_transactions: bool,
-    /// Format a volume that is in use too: its open handles stop working.
-    pub force: bool,
-    /// How many times to try when the format fails, for example because
-    /// another process is looking at the new volume.
-    pub attempts: u32,
+    file_system: String,
+    label: String,
+    cluster_size: u32,
+    quick: bool,
+    short_names: bool,
+    transactions: bool,
+    force: bool,
+    attempts: u32,
 }
 
 impl FormatOptions {
-    /// Options for `file_system`, with the defaults for the rest.
+    /// Formats a volume as `file_system`: `"NTFS"`, `"ReFS"`, `"FAT32"` or
+    /// `"exFAT"`.
     pub fn new(file_system: &str) -> Self {
         Self {
             file_system: file_system.to_owned(),
             label: String::new(),
             cluster_size: 0,
             quick: true,
-            disable_short_names: true,
-            disable_transactions: true,
-            force: true,
+            short_names: false,
+            transactions: false,
+            force: false,
             attempts: 3,
         }
     }
+
+    /// The volume label: up to 32 UTF-16 code units for NTFS and ReFS, and up to
+    /// 11 for FAT32 and exFAT. Those two can't have any of
+    /// `" * + , . / : ; < = > ? [ \ ] |` in it, and FAT32 takes only ASCII
+    /// characters and makes letters upper case.
+    ///
+    /// A label that the file system can't have is an error, and then nothing is
+    /// erased.
+    pub fn label(mut self, label: &str) -> Self {
+        self.label = label.to_owned();
+        self
+    }
+
+    /// The cluster size in bytes; 0 picks the file system's default.
+    pub fn cluster_size(mut self, bytes: u32) -> Self {
+        self.cluster_size = bytes;
+        self
+    }
+
+    /// A quick format, the default, doesn't scan for bad sectors. Without it,
+    /// formatting writes to the whole volume.
+    pub fn quick(mut self, quick: bool) -> Self {
+        self.quick = quick;
+        self
+    }
+
+    /// Give files short names (8.3) as well. Only for NTFS.
+    pub fn short_names(mut self, short_names: bool) -> Self {
+        self.short_names = short_names;
+        self
+    }
+
+    /// Support transactions (TxF). Only for NTFS.
+    pub fn transactions(mut self, transactions: bool) -> Self {
+        self.transactions = transactions;
+        self
+    }
+
+    /// Format a volume that is in use too. Its open handles stop working.
+    pub fn force(mut self, force: bool) -> Self {
+        self.force = force;
+        self
+    }
+
+    /// How many times to try, a second apart, if the format fails for a reason
+    /// that can go away, such as another program that looks at a new volume. 3
+    /// by default.
+    pub fn attempts(mut self, attempts: u32) -> Self {
+        self.attempts = attempts;
+        self
+    }
+
+    fn is(&self, file_system: &str) -> bool {
+        self.file_system.eq_ignore_ascii_case(file_system)
+    }
+
+    /// Why the file system can't have the label, if so. Windows doesn't say it:
+    /// it formats the volume without one, or with other characters.
+    fn label_problem(&self) -> Option<&'static str> {
+        let fat = self.is("FAT") || self.is("FAT32");
+        let (longest, refused) = if fat || self.is("exFAT") {
+            (11, "\"*+,./:;<=>?[\\]|")
+        } else if self.is("NTFS") || self.is("ReFS") {
+            (32, "")
+        } else {
+            return None;
+        };
+        if self.label.encode_utf16().count() > longest {
+            Some("the label is too long for the file system")
+        } else if self.label.contains(|c| c < ' ' || refused.contains(c)) {
+            Some("the label has a character that the file system can't have in one")
+        } else if fat && !self.label.is_ascii() {
+            Some("the label has characters that aren't ASCII")
+        } else {
+            None
+        }
+    }
+
+    fn flags(&self) -> u32 {
+        let ntfs = self.is("NTFS");
+        [
+            (self.quick, FMIFS_FORMAT_QUICK),
+            (self.force, FMIFS_FORMAT_FORCE),
+            (ntfs && !self.short_names, FMIFS_FORMAT_SHORT_NAMES_DISABLE),
+            (ntfs && !self.transactions, FMIFS_FORMAT_TXF_DISABLE),
+        ]
+        .iter()
+        .filter(|(set, _)| *set)
+        .fold(0, |flags, (_, flag)| flags | flag)
+    }
 }
 
-// FormatEx2's callback has no context pointer, so the result reaches the
-// caller through this channel. `SERIAL` keeps formats in the process to one
-// at a time, so each result reaches the right caller.
-static FORMAT: Mutex<Option<Sender<Result<()>>>> = Mutex::new(None);
+/// What FormatEx2 says about a format.
+enum Report {
+    /// Something that can make it fail, as a packet of its own. The last packet
+    /// then has no code.
+    Problem(Problem),
+    /// The last packet: success, or a Win32 code.
+    Finished(core::result::Result<(), u32>),
+}
+
+/// Why a format fails.
+struct Problem {
+    code: HResult,
+    text: &'static str,
+    /// Whether another attempt can go better.
+    passing: bool,
+}
+
+impl Problem {
+    fn from_packet(packet: u32) -> Option<Self> {
+        const ARGUMENT: HResult = codes::ERROR_INVALID_PARAMETER;
+        let (code, text, passing) = match packet {
+            FMIFS_INCOMPATIBLE_FILE_SYSTEM => {
+                (ARGUMENT, "the volume can't have this file system", false)
+            }
+            FMIFS_ACCESS_DENIED => (codes::ERROR_ACCESS_DENIED, "access denied", true),
+            FMIFS_MEDIA_WRITE_PROTECTED => (
+                codes::ERROR_WRITE_PROTECT,
+                "the volume is write-protected",
+                false,
+            ),
+            FMIFS_CANT_LOCK => (
+                codes::ERROR_SHARING_VIOLATION,
+                "the volume is in use, and the format isn't forced",
+                true,
+            ),
+            FMIFS_CANT_QUICK_FORMAT => (ARGUMENT, "the volume can't be formatted quickly", false),
+            FMIFS_IO_ERROR | FMIFS_FORMAT_HARDWARE_FAILURE => (
+                HResult::from_win32(ERROR_IO_DEVICE),
+                "the disk failed",
+                true,
+            ),
+            FMIFS_BAD_LABEL => (ARGUMENT, "the file system can't have this label", false),
+            FMIFS_CLUSTER_SIZE_TOO_SMALL => (ARGUMENT, "the cluster size is too small", false),
+            FMIFS_CLUSTER_SIZE_TOO_BIG => (ARGUMENT, "the cluster size is too big", false),
+            FMIFS_CLUSTER_SIZE_ILLEGAL => (
+                ARGUMENT,
+                "the file system can't have this cluster size",
+                false,
+            ),
+            FMIFS_CLUSTER_SIZE_SECTOR_SIZE_MISMATCH => (
+                ARGUMENT,
+                "the cluster size doesn't fit the sector size",
+                false,
+            ),
+            FMIFS_CLUSTERS_COUNT_BEYOND_32_BITS => {
+                (ARGUMENT, "the volume has too many clusters", false)
+            }
+            FMIFS_VOLUME_TOO_SMALL => (
+                ARGUMENT,
+                "the volume is too small for the file system",
+                false,
+            ),
+            FMIFS_VOLUME_TOO_BIG => (ARGUMENT, "the volume is too big for the file system", false),
+            FMIFS_NO_MEDIA_IN_DEVICE => (codes::ERROR_NOT_READY, "the drive is empty", true),
+            FMIFS_DEVICE_OFFLINE => (codes::ERROR_NOT_READY, "the volume is offline", true),
+            _ => return None,
+        };
+        Some(Self {
+            code,
+            text,
+            passing,
+        })
+    }
+}
+
+// FormatEx2's callback has no context pointer, so its reports reach the caller
+// through this channel. `SERIAL` keeps formats in the process to one at a time,
+// so each report reaches the right caller.
+static REPORTS: Mutex<Option<Sender<Report>>> = Mutex::new(None);
 static SERIAL: Mutex<()> = Mutex::new(());
 
 unsafe extern "system" fn callback(packet: u32, length: u32, data: *mut c_void) -> u8 {
     let has_result = length as usize >= size_of::<FinishedInformation>() && !data.is_null();
-    if packet == FMIFS_FINISHED && has_result {
-        // SAFETY: a Finished packet carries a FinishedInformation, which was
-        // checked to be there.
+    let report = if packet == FMIFS_FINISHED && has_result {
+        // SAFETY: this packet carries a FinishedInformation, which was checked
+        // to be there.
         let info = unsafe { data.cast::<FinishedInformation>().read_unaligned() };
-        let result = match (info.success != 0, info.final_result) {
-            (true, _) => Ok(()),
-            // Format can fail without a reason.
-            (false, 0) => Err(Error::from_win32(ERROR_GEN_FAILURE)),
-            (false, code) => Err(Error::from_win32(code)),
-        };
-        if let Some(sender) = FORMAT.lock().ok().as_deref().and_then(Option::as_ref) {
-            let _ = sender.send(result);
+        Some(Report::Finished(match info.success {
+            0 => Err(info.final_result),
+            _ => Ok(()),
+        }))
+    } else {
+        Problem::from_packet(packet).map(Report::Problem)
+    };
+    if let Some(report) = report {
+        let reports = REPORTS.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(sender) = &*reports {
+            let _ = sender.send(report);
         }
     }
     1
 }
 
-/// Formats the volume at `volume_path`, such as `\\?\Volume{..}`.
+/// How a format ended: with the first problem that FormatEx2 reported, if it
+/// failed.
+fn ended(reports: &Receiver<Report>) -> core::result::Result<(), Problem> {
+    let mut problem = None;
+    // FormatEx2 reports before it returns; the timeout only guards against a
+    // missing report.
+    while let Ok(report) = reports.recv_timeout(Duration::from_secs(5)) {
+        match report {
+            Report::Problem(next) => problem = problem.or(Some(next)),
+            Report::Finished(Ok(())) => return Ok(()),
+            Report::Finished(Err(code)) => {
+                return Err(problem.unwrap_or(Problem {
+                    code: match code {
+                        // It doesn't always say why.
+                        0 => codes::ERROR_GEN_FAILURE,
+                        code => HResult::from_win32(code),
+                    },
+                    text: "the format failed",
+                    passing: true,
+                }));
+            }
+        }
+    }
+    Err(problem.unwrap_or(Problem {
+        code: codes::E_UNEXPECTED,
+        text: "FormatEx2 returned without a result",
+        passing: true,
+    }))
+}
+
+/// Formats the volume at `volume_path`, such as `\\?\Volume{..}`, which brings it
+/// online as well.
 ///
 /// Needs administrator rights. Formats in the process run one at a time.
 pub fn format_volume(volume_path: impl AsRef<Path>, options: &FormatOptions) -> Result<()> {
-    format(volume_path.as_ref(), options)
+    let volume_path = volume_path.as_ref();
+    format(volume_path, options).map_err(|error| {
+        error.context(format_args!(
+            "formatting {} as {}",
+            volume_path.display(),
+            options.file_system
+        ))
+    })
 }
 
 fn format(volume_path: &Path, options: &FormatOptions) -> Result<()> {
+    if let Some(problem) = options.label_problem() {
+        return Err(Error::with_detail(codes::ERROR_INVALID_PARAMETER, problem));
+    }
     let fmifs = Library::load_system("fmifs.dll")?;
     // SAFETY: FormatEx2 has this signature.
     let format_ex2: FormatEx2 = unsafe { fmifs.symbol("FormatEx2")? };
     let volume = wide_device(volume_path)?;
-    let file_system = wide_str(&options.file_system)?;
-    let label = wide_str(&options.label)?;
-    let flags = [
-        (options.quick, FMIFS_FORMAT_QUICK),
-        (options.force, FMIFS_FORMAT_FORCE),
-        (
-            options.disable_short_names,
-            FMIFS_FORMAT_SHORT_NAMES_DISABLE,
-        ),
-        (options.disable_transactions, FMIFS_FORMAT_TXF_DISABLE),
-    ];
-    let flags = flags
-        .iter()
-        .filter(|(set, _)| *set)
-        .fold(0, |flags, (_, flag)| flags | flag);
+    let file_system = wide::argument(&options.file_system)?;
+    let label = wide::argument(&options.label)?;
+    let mut param = FormatEx2Param {
+        major: 2,
+        flags: options.flags(),
+        label: label.as_ptr(),
+        cluster_size: options.cluster_size,
+        ..FormatEx2Param::empty()
+    };
 
-    let _serial = SERIAL.lock().unwrap_or_else(|poison| poison.into_inner());
-    let (sender, receiver) = mpsc::channel();
-    *FORMAT.lock().unwrap_or_else(|poison| poison.into_inner()) = Some(sender);
-    let mut result = Err(Error::new(codes::E_UNEXPECTED));
-    for attempt in 0..options.attempts.max(1) {
-        if attempt > 0 {
-            std::thread::sleep(Duration::from_secs(1));
-        }
-        let mut param = FormatEx2Param {
-            major: 2,
-            flags,
-            label: label.as_ptr(),
-            cluster_size: options.cluster_size,
-            ..FormatEx2Param::empty()
-        };
+    let _serial = SERIAL.lock().unwrap_or_else(PoisonError::into_inner);
+    let report_to = |sender| {
+        *REPORTS.lock().unwrap_or_else(PoisonError::into_inner) = sender;
+    };
+    let mut attempt = 1;
+    let result = loop {
+        // With automount off, new volumes are offline, and can't be formatted.
+        let online = Volume::open(volume_path).and_then(|volume| volume.set_online());
+        let (sender, reports) = mpsc::channel();
+        report_to(Some(sender));
         // SAFETY: the strings are NUL-terminated and, with the parameters,
         // live across the call, which reports through the callback before it
         // returns.
@@ -194,26 +406,19 @@ fn format(volume_path: &Path, options: &FormatOptions) -> Result<()> {
                 callback,
             )
         };
-        // FormatEx2 reports before it returns; the timeout only guards
-        // against a missing report.
-        result = receiver
-            .recv_timeout(Duration::from_secs(5))
-            .unwrap_or_else(|_| {
-                Err(Error::with_detail(
-                    codes::E_UNEXPECTED,
-                    "FormatEx2 returned without a result",
-                ))
-            });
-        if result.is_ok() {
-            break;
+        match (ended(&reports), online) {
+            (Ok(()), _) => break Ok(()),
+            (Err(problem), _) if problem.passing && attempt < options.attempts => {
+                attempt += 1;
+                std::thread::sleep(Duration::from_secs(1));
+            }
+            // FormatEx2 has no reason for a volume that it can't open.
+            (Err(problem), Err(error)) if problem.code == codes::ERROR_GEN_FAILURE => {
+                break Err(error);
+            }
+            (Err(problem), _) => break Err(Error::with_detail(problem.code, problem.text)),
         }
-    }
-    *FORMAT.lock().unwrap_or_else(|poison| poison.into_inner()) = None;
-    result.map_err(|error| {
-        error.set_detail(format!(
-            "formatting {} as {}",
-            volume_path.display(),
-            options.file_system
-        ))
-    })
+    };
+    report_to(None);
+    result
 }

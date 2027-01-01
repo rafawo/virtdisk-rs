@@ -54,7 +54,8 @@ bitflags! {
         const CACHED_IO = 0x8;
         /// Open only the given file, and then its parents one at a time with
         /// [`VirtualDisk::add_parent`](crate::VirtualDisk::add_parent). This
-        /// leaves the paths of the parents in the file as they are.
+        /// leaves the paths of the parents in the file as they are. It needs
+        /// [`OpenOptions::read_only`](crate::OpenOptions::read_only).
         const CUSTOM_DIFF_CHAIN = 0x10;
         /// Open the parents, but not the disk itself, through the host's cache.
         const PARENT_CACHED_IO = 0x20;
@@ -122,8 +123,10 @@ bitflags! {
         const PERMANENT_LIFETIME = 0x4;
         /// The disk isn't for this host but for a virtual machine.
         const NO_LOCAL_HOST = 0x8;
-        /// Give the disk device the system's default security descriptor, not
-        /// the file's.
+        /// Give the volumes the security descriptor that Windows gives to
+        /// others, not the one of the disk's file. One that is set with
+        /// [`security_descriptor`](crate::AttachOptions::security_descriptor)
+        /// counts all the same.
         const NO_SECURITY_DESCRIPTOR = 0x10;
         /// Don't apply the host's encryption policy for new volumes to the
         /// disk.
@@ -159,17 +162,33 @@ bitflags! {
         const NO_BLOCK_MOVES = 0x2;
     }
 
+    /// Options for expanding a virtual disk (`EXPAND_VIRTUAL_DISK_FLAG`).
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+    pub struct ExpandFlags: u32 {
+        /// Tell the users of the disk about its new size. Microsoft's
+        /// documentation doesn't have this flag.
+        const NOTIFY_CHANGE = 0x1;
+    }
+
     /// Options for mirroring a virtual disk (`MIRROR_VIRTUAL_DISK_FLAG`).
     #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
     pub struct MirrorFlags: u32 {
         /// Mirror into an existing file.
         const EXISTING_FILE = 0x1;
-        /// Don't switch to the mirror when it is in sync.
+        /// Leave the mirror inactive. Microsoft's documentation has the flag,
+        /// but not what it does.
         const SKIP_MIRROR_ACTIVATION = 0x2;
         /// Compress SMB traffic to the mirror.
         const ENABLE_SMB_COMPRESSION = 0x4;
         /// The mirror is part of a live migration.
         const IS_LIVE_MIGRATION = 0x8;
+    }
+
+    /// Options for forking a virtual disk (`FORK_VIRTUAL_DISK_FLAG`).
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+    pub struct ForkFlags: u32 {
+        /// Copy into an existing file.
+        const EXISTING_FILE = 0x1;
     }
 
     /// Options for resizing a virtual disk (`RESIZE_VIRTUAL_DISK_FLAG`).
@@ -180,6 +199,40 @@ bitflags! {
         const ALLOW_UNSAFE_VIRTUAL_SIZE = 0x1;
         /// Shrink as far as the disk's partitions allow. The new size must be 0.
         const RESIZE_TO_SMALLEST_SAFE_VIRTUAL_SIZE = 0x2;
+    }
+
+    /// Options for taking a snapshot of a VHD set
+    /// (`TAKE_SNAPSHOT_VHDSET_FLAG`).
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+    pub struct TakeSnapshotFlags: u32 {
+        /// Take a snapshot that can be written to.
+        const WRITEABLE = 0x1;
+    }
+
+    /// Options for deleting a snapshot of a VHD set
+    /// (`DELETE_SNAPSHOT_VHDSET_FLAG`).
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+    pub struct DeleteSnapshotFlags: u32 {
+        /// Leave a reference point behind, so that the changes since the
+        /// snapshot can still be queried. It needs
+        /// [change tracking](crate::VirtualDisk::set_change_tracking) to be on.
+        const PERSIST_RCT = 0x1;
+    }
+
+    /// Options for going back to a snapshot of a VHD set
+    /// (`APPLY_SNAPSHOT_VHDSET_FLAG`).
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+    pub struct ApplySnapshotFlags: u32 {
+        /// The snapshot is one that can be written to.
+        const WRITEABLE = 0x1;
+    }
+
+    /// Options for changing what a VHD set records about a snapshot
+    /// (`MODIFY_VHDSET_FLAG`).
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+    pub struct ModifyVhdSetFlags: u32 {
+        /// The snapshot is one that can be written to.
+        const WRITEABLE_SNAPSHOT = 0x1;
     }
 
     /// What [`storage_dependencies`](crate::storage_dependencies) reports
@@ -225,6 +278,40 @@ bitflags! {
         const ALWAYS_ALLOW_SPARSE = 0x1000;
         /// The file can be encrypted.
         const SUPPORT_ENCRYPTED_FILES = 0x2000;
+    }
+
+    /// What Windows does with a disk ([`Disk::attributes`](crate::Disk::attributes)).
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+    pub struct DiskAttributes: u64 {
+        /// The disk is offline: its volumes don't show up.
+        const OFFLINE = 0x1;
+        /// The disk can't be written to.
+        const READ_ONLY = 0x2;
+    }
+
+    /// The attributes of a partition of a GPT disk. The ones from
+    /// [`DAX`](Self::DAX) on are for
+    /// [basic data partitions](crate::Partition::BASIC_DATA).
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+    pub struct PartitionAttributes: u64 {
+        /// The computer needs the partition to work: disk tools leave it alone.
+        const PLATFORM_REQUIRED = 0x1;
+        /// The firmware doesn't look for a file system on the partition.
+        const NO_BLOCK_IO_PROTOCOL = 0x2;
+        /// A legacy BIOS can boot from the partition.
+        const LEGACY_BIOS_BOOTABLE = 0x4;
+        /// The volume uses direct access to persistent memory.
+        const DAX = 1 << 58;
+        /// The volume is offline.
+        const OFFLINE = 1 << 59;
+        /// The volume can't be written to.
+        const READ_ONLY = 1 << 60;
+        /// The volume is a shadow copy of another one.
+        const SHADOW_COPY = 1 << 61;
+        /// The volume doesn't show up.
+        const HIDDEN = 1 << 62;
+        /// The volume gets no drive letter by itself.
+        const NO_DRIVE_LETTER = 1 << 63;
     }
 }
 

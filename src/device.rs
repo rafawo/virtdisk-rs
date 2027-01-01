@@ -16,15 +16,16 @@ use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::{ERROR_NO_MORE_FILES, HANDLE, INVALID_HANDLE_VALUE};
 use windows_sys::Win32::Storage::FileSystem::{
-    FILE_ATTRIBUTE_NORMAL, FILE_FLAG_NO_BUFFERING, FindFirstVolumeW, FindNextVolumeW,
-    FindVolumeClose, IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS, IOCTL_VOLUME_OFFLINE,
-    IOCTL_VOLUME_ONLINE, PARTITION_BASIC_DATA_GUID, PARTITION_MSFT_RESERVED_GUID,
+    FILE_ATTRIBUTE_NORMAL, FILE_DEVICE_DISK, FILE_FLAG_NO_BUFFERING, FindFirstVolumeW,
+    FindNextVolumeW, FindVolumeClose, IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS,
+    IOCTL_VOLUME_IS_OFFLINE, IOCTL_VOLUME_OFFLINE, IOCTL_VOLUME_ONLINE, PARTITION_BASIC_DATA_GUID,
+    PARTITION_MSFT_RECOVERY_GUID, PARTITION_MSFT_RESERVED_GUID, PARTITION_SYSTEM_GUID,
 };
 use windows_sys::Win32::System::Ioctl::{
-    CREATE_DISK, CREATE_DISK_0, CREATE_DISK_GPT, DISK_ATTRIBUTE_OFFLINE, DISK_ATTRIBUTE_READ_ONLY,
-    DISK_EXTENT, DISK_GROW_PARTITION, DRIVE_LAYOUT_INFORMATION_EX, FSCTL_EXTEND_VOLUME,
-    FSCTL_GET_NTFS_VOLUME_DATA, GET_LENGTH_INFORMATION, GPT_BASIC_DATA_ATTRIBUTE_NO_DRIVE_LETTER,
-    IOCTL_DISK_CREATE_DISK, IOCTL_DISK_GET_DRIVE_LAYOUT_EX, IOCTL_DISK_GET_LENGTH_INFO,
+    CREATE_DISK, CREATE_DISK_0, CREATE_DISK_GPT, DISK_EXTENT, DISK_GROW_PARTITION,
+    DRIVE_LAYOUT_INFORMATION_EX, FSCTL_EXTEND_VOLUME, FSCTL_GET_NTFS_VOLUME_DATA,
+    GET_DISK_ATTRIBUTES, GET_LENGTH_INFORMATION, IOCTL_DISK_CREATE_DISK,
+    IOCTL_DISK_GET_DISK_ATTRIBUTES, IOCTL_DISK_GET_DRIVE_LAYOUT_EX, IOCTL_DISK_GET_LENGTH_INFO,
     IOCTL_DISK_GROW_PARTITION, IOCTL_DISK_SET_DISK_ATTRIBUTES, IOCTL_DISK_SET_DRIVE_LAYOUT_EX,
     IOCTL_DISK_UPDATE_PROPERTIES, IOCTL_STORAGE_GET_DEVICE_NUMBER, NTFS_VOLUME_DATA_BUFFER,
     PARTITION_INFORMATION_EX, PARTITION_INFORMATION_EX_0, PARTITION_INFORMATION_GPT,
@@ -32,13 +33,16 @@ use windows_sys::Win32::System::Ioctl::{
 };
 use winerror_rs::{Error, HResult, Result, codes};
 use winutils_rs::guid::Guid;
+use winutils_rs::security::{SecurityDescriptor, with_privileges};
 use winutils_rs::wide;
 
-use crate::disk::VirtualDisk;
-use crate::flags::{AttachFlags, DependencyFlags, DependencyQuery};
+use crate::disk::{AttachOptions, VirtualDisk};
+use crate::flags::{
+    AttachFlags, DependencyFlags, DependencyQuery, DiskAttributes, PartitionAttributes,
+};
 use crate::format::{FormatOptions, format_volume};
 use crate::info::storage_dependencies;
-use crate::ioctl::{self, NONE_IN, NONE_OUT, READ_WRITE, open_device, open_file};
+use crate::ioctl::{self, NONE_IN, NONE_OUT, READ, READ_WRITE, open_device, open_file};
 use crate::notify::{DeviceNotification, VOLUME_INTERFACE};
 use crate::sys::{aligned_buffer, from_guid, guid};
 
@@ -46,16 +50,17 @@ use crate::sys::{aligned_buffer, from_guid, guid};
 const RESERVED_PARTITION_BYTES: u64 = 128 << 20;
 /// Where [`Disk::format`] starts the first partition.
 const FIRST_PARTITION_OFFSET: u64 = 1 << 20;
+/// How long the volumes of a disk get to show up.
+const VOLUME_TIMEOUT: Duration = Duration::from_secs(60);
 
-/// An open disk device, such as `\\.\PhysicalDrive2`. The handle closes on
-/// drop.
+/// An open disk device, such as `\\.\PhysicalDrive2`, or the CD drive of an
+/// attached ISO image, such as `\\.\CDROM1`. The handle closes on drop.
 ///
 /// Get one for an attached virtual disk with
 /// [`VirtualDisk::disk`](crate::VirtualDisk::disk).
 ///
 /// ```no_run
-/// # fn main() -> winerror_rs::Result<()> {
-/// use std::time::Duration;
+/// # fn main() -> virtdisk_rs::Result<()> {
 /// use virtdisk_rs::{AttachFlags, VirtualDisk};
 ///
 /// let vhd = VirtualDisk::create("data.vhdx").size(4 << 30).create()?;
@@ -73,6 +78,7 @@ pub struct Disk {
 
 /// A volume [`Disk::format`] created.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub struct FormattedVolume {
     /// The volume's path, `\\?\Volume{..}` without a trailing backslash.
     pub volume_path: String,
@@ -82,8 +88,10 @@ pub struct FormattedVolume {
     pub partition_id: Guid,
 }
 
-/// A partition of a GPT disk.
+/// A partition of a GPT disk. [`Partition::new`] makes one for
+/// [`Disk::set_partitions`], and its fields can be changed after that.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub struct Partition {
     /// The partition number, from 1. Windows picks it.
     pub number: u32,
@@ -95,8 +103,8 @@ pub struct Partition {
     pub partition_type: Guid,
     /// The partition's unique ID.
     pub id: Guid,
-    /// The GPT attribute bits.
-    pub attributes: u64,
+    /// The GPT attributes.
+    pub attributes: PartitionAttributes,
     /// The partition's name: up to 36 UTF-16 units, and often empty.
     pub name: String,
 }
@@ -106,6 +114,10 @@ impl Partition {
     pub const BASIC_DATA: Guid = from_guid(PARTITION_BASIC_DATA_GUID);
     /// The Microsoft reserved partition (`PARTITION_MSFT_RESERVED_GUID`).
     pub const MICROSOFT_RESERVED: Guid = from_guid(PARTITION_MSFT_RESERVED_GUID);
+    /// The partition that UEFI firmware boots from (`PARTITION_SYSTEM_GUID`).
+    pub const EFI_SYSTEM: Guid = from_guid(PARTITION_SYSTEM_GUID);
+    /// A recovery partition of Windows (`PARTITION_MSFT_RECOVERY_GUID`).
+    pub const MICROSOFT_RECOVERY: Guid = from_guid(PARTITION_MSFT_RECOVERY_GUID);
 
     /// A partition of `length` bytes at `offset`, for
     /// [`Disk::set_partitions`]. It gets a new unique ID, no attributes and no
@@ -117,7 +129,7 @@ impl Partition {
             length,
             partition_type,
             id: Guid::new()?,
-            attributes: 0,
+            attributes: PartitionAttributes::empty(),
             name: String::new(),
         })
     }
@@ -134,7 +146,7 @@ impl Partition {
             length: entry.PartitionLength as u64,
             partition_type: from_guid(gpt.PartitionType),
             id: from_guid(gpt.PartitionId),
-            attributes: gpt.Attributes,
+            attributes: PartitionAttributes::from_bits_retain(gpt.Attributes),
             name: wide::from_wide_lossy(&gpt.Name),
         })
     }
@@ -143,7 +155,7 @@ impl Partition {
         let mut gpt = PARTITION_INFORMATION_GPT {
             PartitionType: guid(self.partition_type),
             PartitionId: guid(self.id),
-            Attributes: self.attributes,
+            Attributes: self.attributes.bits(),
             ..Default::default()
         };
         let name: Vec<u16> = self.name.encode_utf16().collect();
@@ -172,6 +184,7 @@ fn not_gpt() -> Error {
 
 /// The partitions of a GPT disk.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub struct GptLayout {
     /// The GPT disk ID.
     pub disk_id: Guid,
@@ -183,17 +196,44 @@ pub struct GptLayout {
     pub partitions: Vec<Partition>,
 }
 
+impl GptLayout {
+    /// The partition with the ID of `partition`, as it is in this layout.
+    fn find(&self, partition: &Partition) -> Result<&Partition> {
+        let found = self.partitions.iter().find(|p| p.id == partition.id);
+        found.ok_or_else(|| {
+            Error::with_detail(
+                codes::ERROR_NOT_FOUND,
+                format!("the disk has no partition {}", partition.id),
+            )
+        })
+    }
+
+    /// How many bytes right behind `partition` belong to no other one.
+    fn free_behind(&self, partition: &Partition) -> u64 {
+        let end = partition.offset + partition.length;
+        let next = self.partitions.iter().map(|p| p.offset);
+        let next = next.filter(|&offset| offset >= end).min();
+        let free_end = next.unwrap_or(self.usable_offset + self.usable_length);
+        free_end.saturating_sub(end)
+    }
+}
+
 impl Disk {
     /// Opens a disk by path: a device path such as `\\.\PhysicalDrive2` or
     /// `\\?\scsi#disk&..`, for reading and writing.
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
-        Ok(Self {
-            handle: open_device(
-                path.as_ref(),
-                READ_WRITE,
-                FILE_ATTRIBUTE_NORMAL | FILE_FLAG_NO_BUFFERING,
-            )?,
-        })
+        Self::open_with(path.as_ref(), READ_WRITE)
+    }
+
+    /// Opens a disk as [`open`](Self::open) does, but only for reading.
+    pub fn open_read_only(path: impl AsRef<Path>) -> Result<Self> {
+        Self::open_with(path.as_ref(), READ)
+    }
+
+    fn open_with(path: &Path, access: u32) -> Result<Self> {
+        let flags = FILE_ATTRIBUTE_NORMAL | FILE_FLAG_NO_BUFFERING;
+        let handle = open_device(path, access, flags)?;
+        Ok(Self { handle })
     }
 
     fn raw(&self) -> HANDLE {
@@ -208,54 +248,85 @@ impl Disk {
         Ok(info.Length as u64)
     }
 
-    /// The disk number, as in `\\.\PhysicalDrive<number>`.
+    /// The disk number, as in `\\.\PhysicalDrive<number>`. It fails for an ISO
+    /// image, which is a CD drive.
     pub fn number(&self) -> Result<u32> {
-        // SAFETY: the IOCTL returns a STORAGE_DEVICE_NUMBER.
-        let number: STORAGE_DEVICE_NUMBER =
-            unsafe { ioctl::query(self.raw(), IOCTL_STORAGE_GET_DEVICE_NUMBER) }?;
-        Ok(number.DeviceNumber)
+        let (kind, number) = device_number(self.raw())?;
+        if kind != FILE_DEVICE_DISK {
+            return Err(Error::with_detail(
+                codes::E_INVALIDARG,
+                "the device isn't a hard disk",
+            ));
+        }
+        Ok(number)
     }
 
-    /// Brings the disk online and makes it writable, for this boot only, so
-    /// its volumes show up.
-    pub fn set_online(&self) -> Result<()> {
+    /// Whether the disk is offline or read-only.
+    pub fn attributes(&self) -> Result<DiskAttributes> {
+        // SAFETY: the IOCTL returns a GET_DISK_ATTRIBUTES.
+        let info: GET_DISK_ATTRIBUTES =
+            unsafe { ioctl::query(self.raw(), IOCTL_DISK_GET_DISK_ATTRIBUTES) }?;
+        Ok(DiskAttributes::from_bits_retain(info.Attributes))
+    }
+
+    /// Takes the disk offline or makes it read-only, or both or neither, until
+    /// it's attached again or the host restarts.
+    ///
+    /// Programs lose their access to the volumes of a disk that goes offline.
+    pub fn set_attributes(&self, attributes: DiskAttributes) -> Result<()> {
         let attributes = SET_DISK_ATTRIBUTES {
             Version: size_of::<SET_DISK_ATTRIBUTES>() as u32,
             Persist: 0,
             Reserved1: [0; 3],
-            Attributes: 0,
-            AttributesMask: DISK_ATTRIBUTE_OFFLINE | DISK_ATTRIBUTE_READ_ONLY,
+            Attributes: attributes.bits(),
+            AttributesMask: DiskAttributes::all().bits(),
             Reserved2: [0; 4],
         };
         // SAFETY: the IOCTL takes a SET_DISK_ATTRIBUTES.
         unsafe { ioctl::send(self.raw(), IOCTL_DISK_SET_DISK_ATTRIBUTES, &attributes) }
     }
 
+    /// Brings the disk online and makes it writable, so that its volumes show
+    /// up. The same as [`set_attributes`](Self::set_attributes) with none.
+    ///
+    /// Windows leaves a new disk offline if the host's policy for new disks says
+    /// so (`san` in `diskpart`). Several copies of one disk can be online at the
+    /// same time: they keep its IDs, and the volumes of the later ones get other
+    /// paths.
+    pub fn set_online(&self) -> Result<()> {
+        self.set_attributes(DiskAttributes::empty())
+    }
+
     /// The paths (`\\?\Volume{..}`, without a trailing backslash) of the
     /// volumes on this disk, also of those that go over several disks.
     pub fn volumes(&self) -> Result<Vec<String>> {
-        self.volumes_where(|_| true)
+        self.volumes_at(None)
     }
 
     /// The path of the volume on `partition`, or `None` if it doesn't show up as
     /// one.
     pub fn volume_on(&self, partition: &Partition) -> Result<Option<String>> {
-        let volumes = self.volumes_where(|extent| extent.offset == partition.offset)?;
+        let volumes = self.volumes_at(Some(partition.offset))?;
         Ok(volumes.into_iter().next())
     }
 
-    /// The volumes with a part of this disk that `matches`.
-    fn volumes_where(&self, matches: impl Fn(&VolumeExtent) -> bool) -> Result<Vec<String>> {
-        let number = self.number()?;
+    /// The volumes on this disk, or only the one on the partition at `offset`.
+    fn volumes_at(&self, offset: Option<u64>) -> Result<Vec<String>> {
+        let device = device_number(self.raw())?;
+        let is_here = |volume: HANDLE| match device {
+            (FILE_DEVICE_DISK, number) => extents(volume).is_ok_and(|extents| {
+                extents.iter().any(|extent| {
+                    extent.disk_number == number && offset.is_none_or(|at| extent.offset == at)
+                })
+            }),
+            // The volume in a CD drive is the drive, and on no disk.
+            _ => offset.is_none() && device_number(volume).is_ok_and(|number| number == device),
+        };
         let mut volumes = all_volumes()?;
         volumes.retain(|volume| {
-            // Volumes that can't be opened, or are on no disk, such as those of
-            // CD-ROM drives, aren't on this one.
+            // The ones that can't be opened aren't on this disk.
             open_device(volume.as_ref(), 0, FILE_ATTRIBUTE_NORMAL)
-                .and_then(|device| extents(device.as_raw_handle()))
-                .unwrap_or_default()
-                .iter()
-                .any(|extent| extent.disk_number == number && matches(extent))
+                .is_ok_and(|volume| is_here(volume.as_raw_handle()))
         });
         Ok(volumes)
     }
@@ -265,22 +336,37 @@ impl Disk {
     /// [`wait_for_volume_on`](Self::wait_for_volume_on) waits for the one on a
     /// given partition.
     ///
-    /// Every few seconds it brings the disk online again, because the
-    /// partition manager can leave a newly attached disk offline when its
-    /// signature conflicts with another disk's.
+    /// This only waits. The volumes of a disk that is offline never show up:
+    /// [`bring_volume_online`](Self::bring_volume_online) sees to that too.
     pub fn wait_for_volume(&self, timeout: Duration) -> Result<String> {
-        self.wait_for(timeout, || Ok(self.volumes()?.into_iter().next()))
+        self.wait_for(timeout, false, || Ok(self.volumes()?.into_iter().next()))
     }
 
     /// Like [`wait_for_volume`](Self::wait_for_volume), for the volume on
     /// `partition`.
     pub fn wait_for_volume_on(&self, partition: &Partition, timeout: Duration) -> Result<String> {
-        self.wait_for(timeout, || self.volume_on(partition))
+        self.wait_for(timeout, false, || self.volume_on(partition))
     }
 
+    /// Brings the disk and its volume online, waits up to `timeout` until the
+    /// volume is there, and returns its path. If the disk has several, it's any
+    /// of them.
+    ///
+    /// To do it step by step, call [`set_online`](Self::set_online), then
+    /// [`wait_for_volume_on`](Self::wait_for_volume_on), and then
+    /// [`Volume::set_online`].
+    pub fn bring_volume_online(&self, timeout: Duration) -> Result<String> {
+        let volume = self.wait_for(timeout, true, || Ok(self.volumes()?.into_iter().next()))?;
+        Volume::open(&volume)?.set_online()?;
+        Ok(volume)
+    }
+
+    /// Waits for what `find` looks for, and keeps the disk online meanwhile if
+    /// `online`.
     fn wait_for(
         &self,
         timeout: Duration,
+        online: bool,
         find: impl Fn() -> Result<Option<String>>,
     ) -> Result<String> {
         const RETRY: Duration = Duration::from_secs(5);
@@ -293,17 +379,27 @@ impl Disk {
             })?;
         let start = Instant::now();
         loop {
-            if let Some(volume) = find()? {
+            let volume = find()?;
+            // After that: the volumes of a disk that goes offline are still
+            // there for a moment. A CD drive has no attributes.
+            let attributes = self.attributes().unwrap_or_default();
+            let offline = attributes.contains(DiskAttributes::OFFLINE);
+            if let (Some(volume), false) = (volume, offline) {
                 return Ok(volume);
             }
             let left = timeout.saturating_sub(start.elapsed());
             if left.is_zero() {
-                return Err(Error::with_detail(
-                    codes::ERROR_TIMEOUT,
-                    "no volume showed up on the disk",
-                ));
+                let detail = match offline {
+                    true => "no volume showed up on the disk, which is offline",
+                    false => "no volume showed up on the disk",
+                };
+                return Err(Error::with_detail(codes::ERROR_TIMEOUT, detail));
             }
-            self.set_online()?;
+            // Again each time: Windows can still be deciding about a disk that
+            // was just attached, and take it offline after this.
+            if online && offline {
+                self.set_online()?;
+            }
             let _ = arrivals.recv_timeout(left.min(RETRY));
         }
     }
@@ -356,10 +452,11 @@ impl Disk {
     }
 
     /// Makes this a GPT disk without partitions, with this disk ID or a new
-    /// one, and returns its layout.
+    /// one, and returns its layout. Brings the disk online for that.
     ///
     /// This erases the disk's partition table.
     pub fn initialize_gpt(&self, disk_id: Option<Guid>) -> Result<GptLayout> {
+        self.set_online()?;
         let create = CREATE_DISK {
             PartitionStyle: PARTITION_STYLE_GPT,
             Anonymous: CREATE_DISK_0 {
@@ -413,43 +510,35 @@ impl Disk {
         self.gpt_layout()
     }
 
-    /// Makes this a GPT disk with a 128 MB Microsoft reserved partition, and
+    /// Makes this a GPT disk with a 128 MiB Microsoft reserved partition, and
     /// one basic data partition without a drive letter over the rest. Returns
-    /// the disk ID and the data partition, which shows up as a volume once the
-    /// disk is online.
+    /// the disk ID and the data partition, which shows up as a volume soon after.
     ///
-    /// This erases the disk's partition table. For other partitions, use
+    /// This erases the disk's partition table. The disk must be larger than 130
+    /// MiB. For a smaller one or other partitions, use
     /// [`initialize_gpt`](Self::initialize_gpt) and
     /// [`set_partitions`](Self::set_partitions).
     pub fn create_data_partition(&self) -> Result<(Guid, Partition)> {
-        let layout = self.initialize_gpt(None)?;
-        let end = layout.usable_offset + layout.usable_length;
         let offset = FIRST_PARTITION_OFFSET + RESERVED_PARTITION_BYTES;
-        if end <= offset {
+        // The last MiB has the second copy of the partition table. Look before
+        // anything is erased.
+        if self.length()? <= offset + (1 << 20) {
             return Err(Error::with_detail(
                 codes::E_INVALIDARG,
-                "the disk is too small",
+                "the disk is too small: it must be larger than 130 MiB",
             ));
         }
+        let layout = self.initialize_gpt(None)?;
+        let end = layout.usable_offset + layout.usable_length;
         let reserved = Partition::new(
             Partition::MICROSOFT_RESERVED,
             FIRST_PARTITION_OFFSET,
             RESERVED_PARTITION_BYTES,
         )?;
-        let data = Partition {
-            attributes: GPT_BASIC_DATA_ATTRIBUTE_NO_DRIVE_LETTER,
-            ..Partition::new(Partition::BASIC_DATA, offset, end - offset)?
-        };
-        let id = data.id;
-        let layout = self.set_partitions(&[reserved, data])?;
-        let data = layout.partitions.into_iter().find(|data| data.id == id);
-        let data = data.ok_or_else(|| {
-            Error::with_detail(
-                codes::ERROR_NOT_FOUND,
-                "the new partition isn't in the layout",
-            )
-        })?;
-        Ok((layout.disk_id, data))
+        let mut data = Partition::new(Partition::BASIC_DATA, offset, end - offset)?;
+        data.attributes = PartitionAttributes::NO_DRIVE_LETTER;
+        let layout = self.set_partitions(&[reserved, data.clone()])?;
+        Ok((layout.disk_id, layout.find(&data)?.clone()))
     }
 
     /// Partitions the disk with [`create_data_partition`](Self::create_data_partition),
@@ -461,17 +550,19 @@ impl Disk {
         self.format_with(&FormatOptions::new(file_system))
     }
 
-    /// [`format`](Self::format) with more options.
+    /// [`format`](Self::format) with more options. The format is always
+    /// [forced](FormatOptions::force): other programs look at a new volume as
+    /// soon as it's there.
     pub fn format_with(&self, options: &FormatOptions) -> Result<FormattedVolume> {
         // One of these can be where the new volume will be, and can still show
         // up for a moment after its partition is gone.
         let before = self.volumes()?;
         let (disk_id, partition) = self.create_data_partition()?;
-        let volume_path = self.wait_for(Duration::from_secs(60), || {
+        let volume_path = self.wait_for(VOLUME_TIMEOUT, true, || {
             let volume = self.volume_on(&partition)?;
             Ok(volume.filter(|volume| !before.contains(volume)))
         })?;
-        format_volume(&volume_path, options)?;
+        format_volume(&volume_path, &options.clone().force(true))?;
         Ok(FormattedVolume {
             volume_path,
             disk_id,
@@ -479,59 +570,77 @@ impl Disk {
         })
     }
 
-    /// Grows the last basic data partition over any free space right after it,
-    /// and its NTFS file system with it. Returns `false` if there was nothing
-    /// to grow.
-    ///
-    /// Call it after growing the disk, for example with
-    /// [`VirtualDisk::resize`](crate::VirtualDisk::resize).
-    pub fn expand_volume(&self) -> Result<bool> {
-        let layout = self.gpt_layout()?;
-        let Some(partition) = layout
-            .partitions
-            .iter()
-            .filter(|p| p.partition_type == Partition::BASIC_DATA)
-            .max_by_key(|p| p.offset)
-        else {
-            return Err(Error::with_detail(
-                codes::E_INVALIDARG,
-                "the disk has no data partition",
-            ));
+    /// Makes `partition` `bytes` longer, into the free space right behind it.
+    /// Its file system stays as it is, until [`Volume::extend`] grows it.
+    pub fn grow_partition(&self, partition: &Partition, bytes: u64) -> Result<()> {
+        let too_long = |_| Error::with_detail(codes::E_INVALIDARG, "the partition is too long");
+        let grow = DISK_GROW_PARTITION {
+            PartitionNumber: self.gpt_layout()?.find(partition)?.number,
+            BytesToGrow: bytes.try_into().map_err(too_long)?,
         };
-        let end = partition.offset + partition.length;
-        // The free space ends at the next partition or at the end of the disk.
-        let free_end = layout
-            .partitions
-            .iter()
-            .map(|p| p.offset)
-            .filter(|&offset| offset >= end)
-            .min()
-            .unwrap_or(layout.usable_offset + layout.usable_length);
-        let mut length = partition.length;
-        if end < free_end {
-            let grow = DISK_GROW_PARTITION {
-                PartitionNumber: partition.number,
-                BytesToGrow: (free_end - end) as i64,
-            };
-            // SAFETY: the IOCTL takes a DISK_GROW_PARTITION.
-            unsafe { ioctl::send(self.raw(), IOCTL_DISK_GROW_PARTITION, &grow) }?;
-            // SAFETY: the IOCTL takes no buffers.
-            unsafe { ioctl::raw(self.raw(), IOCTL_DISK_UPDATE_PROPERTIES, NONE_IN, NONE_OUT) }?;
-            length += free_end - end;
-        }
-        let volume_path = self.wait_for_volume_on(partition, Duration::from_secs(60))?;
-        let volume = Volume::open(&volume_path)?;
+        // SAFETY: the IOCTL takes a DISK_GROW_PARTITION.
+        unsafe { ioctl::send(self.raw(), IOCTL_DISK_GROW_PARTITION, &grow) }?;
+        self.update_properties()
+    }
+
+    /// Makes Windows look at the size of the disk and its partitions again.
+    fn update_properties(&self) -> Result<()> {
+        // SAFETY: the IOCTL takes no buffers.
+        unsafe { ioctl::raw(self.raw(), IOCTL_DISK_UPDATE_PROPERTIES, NONE_IN, NONE_OUT) }?;
+        Ok(())
+    }
+
+    /// Grows the last basic data partition of a GPT disk over any free space
+    /// right after it, and its NTFS file system with it. Returns `false` if
+    /// there was nothing to grow.
+    ///
+    /// Call it after growing the virtual disk, for example with
+    /// [`VirtualDisk::resize`](crate::VirtualDisk::resize). The disk has to be
+    /// online.
+    pub fn expand_volume(&self) -> Result<bool> {
+        self.update_properties()?;
+        let partitions = self.gpt_layout()?.partitions.into_iter();
+        let last = partitions
+            .filter(|partition| partition.partition_type == Partition::BASIC_DATA)
+            .max_by_key(|partition| partition.offset);
+        let none = || Error::with_detail(codes::E_INVALIDARG, "the disk has no data partition");
+        self.expand_volume_on(&last.ok_or_else(none)?)
+    }
+
+    /// Like [`expand_volume`](Self::expand_volume), for `partition` and the
+    /// volume on it.
+    ///
+    /// Nothing changes if the volume doesn't have NTFS. For other file systems,
+    /// [`grow_partition`](Self::grow_partition) makes the room.
+    pub fn expand_volume_on(&self, partition: &Partition) -> Result<bool> {
+        self.update_properties()?;
+        let layout = self.gpt_layout()?;
+        let partition = layout.find(partition)?;
+        let volume = self.wait_for_volume_on(partition, VOLUME_TIMEOUT)?;
+        // With a handle of its own, so that the next one gets the file system.
+        Volume::open(&volume)?.set_online()?;
+        let volume = Volume::open(&volume)?;
         let ntfs = volume.ntfs_info()?;
-        let sectors = length / u64::from(ntfs.bytes_per_sector);
-        let sectors_per_cluster = u64::from(ntfs.bytes_per_cluster / ntfs.bytes_per_sector);
-        // NTFS can end up a sector short of what it was asked for, so only
-        // extend when at least a cluster is left.
-        if sectors < ntfs.total_sectors + sectors_per_cluster {
+        let free = layout.free_behind(partition);
+        if free > 0 {
+            self.grow_partition(partition, free)?;
+        }
+        let sectors = (partition.length + free) / u64::from(ntfs.bytes_per_sector);
+        if sectors <= ntfs.most_sectors() {
             return Ok(false);
         }
         volume.extend(sectors)?;
         Ok(true)
     }
+}
+
+/// The kind of a device and its number, which only devices of the same kind
+/// don't share: the first disk and the first CD drive are both 0.
+fn device_number(device: HANDLE) -> Result<(u32, u32)> {
+    // SAFETY: the IOCTL returns a STORAGE_DEVICE_NUMBER.
+    let number: STORAGE_DEVICE_NUMBER =
+        unsafe { ioctl::query(device, IOCTL_STORAGE_GET_DEVICE_NUMBER) }?;
+    Ok((number.DeviceType, number.DeviceNumber))
 }
 
 /// An open volume, such as `\\?\Volume{..}` or `\\.\C:`. The handle closes
@@ -543,6 +652,7 @@ pub struct Volume {
 
 /// A part of a disk that belongs to a volume.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub struct VolumeExtent {
     /// The number of the disk, as in `\\.\PhysicalDrive<number>`.
     pub disk_number: u32,
@@ -554,6 +664,7 @@ pub struct VolumeExtent {
 
 /// NTFS details of a volume (`NTFS_VOLUME_DATA_BUFFER`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub struct NtfsInfo {
     /// The volume serial number.
     pub serial_number: u64,
@@ -585,13 +696,27 @@ pub struct NtfsInfo {
     pub mft_zone_end: u64,
 }
 
+impl NtfsInfo {
+    /// The most sectors that the partition can have without room for another
+    /// cluster. NTFS keeps the last sector for a copy of the first one, and
+    /// doesn't count it.
+    fn most_sectors(&self) -> u64 {
+        self.total_sectors + u64::from(self.bytes_per_cluster / self.bytes_per_sector)
+    }
+}
+
 impl Volume {
     /// Opens a volume for reading and writing. A trailing backslash is
     /// ignored.
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
-        Ok(Self {
-            handle: open_device(path.as_ref(), READ_WRITE, FILE_ATTRIBUTE_NORMAL)?,
-        })
+        let handle = open_device(path.as_ref(), READ_WRITE, FILE_ATTRIBUTE_NORMAL)?;
+        Ok(Self { handle })
+    }
+
+    /// Opens a volume as [`open`](Self::open) does, but only for reading.
+    pub fn open_read_only(path: impl AsRef<Path>) -> Result<Self> {
+        let handle = open_device(path.as_ref(), READ, FILE_ATTRIBUTE_NORMAL)?;
+        Ok(Self { handle })
     }
 
     fn raw(&self) -> HANDLE {
@@ -646,15 +771,47 @@ impl Volume {
         unsafe { ioctl::send(self.raw(), FSCTL_EXTEND_VOLUME, &sectors) }
     }
 
-    /// Takes the volume offline and back online, which mounts its file
-    /// system when automount is off (`mountvol /N`).
-    pub fn remount(&self) -> Result<()> {
-        // SAFETY: neither IOCTL takes buffers.
-        unsafe {
-            ioctl::raw(self.raw(), IOCTL_VOLUME_OFFLINE, NONE_IN, NONE_OUT)?;
-            ioctl::raw(self.raw(), IOCTL_VOLUME_ONLINE, NONE_IN, NONE_OUT)?;
+    /// Whether the volume is online. Windows brings new volumes online by
+    /// itself, unless automount is off (`mountvol /N`).
+    pub fn is_online(&self) -> Result<bool> {
+        match self.control(IOCTL_VOLUME_IS_OFFLINE) {
+            Ok(()) => Ok(false),
+            // The way in which it says no.
+            Err(error) if error.code() == codes::ERROR_GEN_FAILURE => Ok(true),
+            Err(error) => Err(error),
         }
-        Ok(())
+    }
+
+    /// Brings the volume online, so that the files on it can be used.
+    ///
+    /// Windows doesn't mount the file system while there is still a handle from
+    /// before, such as this `Volume`. So drop it, and open the volume again for
+    /// [`ntfs_info`](Self::ntfs_info) or [`extend`](Self::extend):
+    ///
+    /// ```no_run
+    /// # fn example(path: &str) -> virtdisk_rs::Result<()> {
+    /// use virtdisk_rs::Volume;
+    ///
+    /// Volume::open(path)?.set_online()?;
+    /// println!("{:?}", Volume::open(path)?.ntfs_info()?);
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn set_online(&self) -> Result<()> {
+        self.control(IOCTL_VOLUME_ONLINE)
+    }
+
+    /// Takes the volume offline, until [`set_online`](Self::set_online): Windows
+    /// doesn't mount its file system then. One that is mounted already stays, and
+    /// its files can still be used.
+    pub fn set_offline(&self) -> Result<()> {
+        self.control(IOCTL_VOLUME_OFFLINE)
+    }
+
+    /// Sends a control code that takes and returns nothing.
+    fn control(&self, code: u32) -> Result<()> {
+        // SAFETY: the IOCTL takes no buffers.
+        unsafe { ioctl::raw(self.raw(), code, NONE_IN, NONE_OUT) }.map(drop)
     }
 }
 
@@ -737,7 +894,8 @@ pub fn all_volumes() -> Result<Vec<String>> {
 const IOCTL_STORAGE_SURFACE_VIRTUAL_DISK: u32 = 0x002D_191C;
 const IOCTL_STORAGE_SET_SURFACE_CACHE_POLICY: u32 = 0x002D_1A10;
 
-/// How the host caches writes to an attached virtual disk.
+/// How the host caches writes to an attached virtual disk, for
+/// [`AttachOptions::cache_mode`] and [`VirtualDisk::set_cache_mode`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct CacheMode(pub u16);
 
@@ -769,47 +927,55 @@ struct CachePolicyRequest {
     cache_mode: u16,
 }
 
-impl VirtualDisk {
-    /// Opens the disk device of this attached virtual disk.
-    pub fn disk(&self) -> Result<Disk> {
-        Disk::open(self.physical_path()?)
-    }
-
-    /// Attaches the disk with a cache mode, which
-    /// [`attach`](Self::attach) can't set, then brings it online. Takes
-    /// `SeManageVolumePrivilege`, so it needs administrator rights.
-    ///
-    /// This uses `IOCTL_STORAGE_SURFACE_VIRTUAL_DISK`, which Windows doesn't
-    /// document.
-    pub fn attach_with_cache_mode(&self, flags: AttachFlags, cache_mode: CacheMode) -> Result<()> {
+impl AttachOptions<'_> {
+    /// Attaches the disk with a cache mode.
+    pub(crate) fn attach_with(&self, cache_mode: CacheMode) -> Result<()> {
+        let mut flags = self.flags;
+        let range = self.range.clone().unwrap_or_default();
+        if self.range.is_some() {
+            flags |= AttachFlags::RESTRICTED_RANGE;
+        }
+        let security = self.security.map_or(&[][..], SecurityDescriptor::as_bytes);
         let request = SurfaceRequest {
             request_level: 1,
             flags: flags.bits(),
             provider_flags: 0,
-            security_descriptor_offset: 0,
-            security_descriptor_length: 0,
+            security_descriptor_offset: match security {
+                [] => 0,
+                _ => size_of::<SurfaceRequest>() as u32,
+            },
+            security_descriptor_length: security.len() as u32,
             internal_reserved_flags: 0,
             cache_mode: cache_mode.0,
             qos_flow_id: guid(Guid::NIL),
-            restricted_offset: 0,
-            restricted_length: 0,
+            restricted_offset: range.start,
+            restricted_length: range.end - range.start,
         };
-        {
-            let _privilege = winutils_rs::security::Privilege::enable("SeManageVolumePrivilege")?;
+        let length = size_of::<SurfaceRequest>() + security.len();
+        let mut buffer = aligned_buffer(length);
+        let start = buffer.as_mut_ptr().cast::<SurfaceRequest>();
+        // SAFETY: the buffer is aligned, and has room for the request and the
+        // security descriptor behind it.
+        unsafe {
+            start.write(request);
+            let after = start.add(1).cast::<u8>();
+            after.copy_from_nonoverlapping(security.as_ptr(), security.len());
+        }
+        let input = (buffer.as_ptr().cast(), length);
+        with_privileges(&["SeManageVolumePrivilege"], || {
+            let code = IOCTL_STORAGE_SURFACE_VIRTUAL_DISK;
             // SAFETY: the IOCTL takes this request.
-            unsafe {
-                ioctl::send(
-                    self.as_handle().as_raw_handle(),
-                    IOCTL_STORAGE_SURFACE_VIRTUAL_DISK,
-                    &request,
-                )
-            }?;
-        }
-        if let Err(error) = self.disk().and_then(|disk| disk.set_online()) {
-            let _ = self.detach();
-            return Err(error);
-        }
-        Ok(())
+            unsafe { ioctl::raw(self.disk.raw(), code, input, NONE_OUT) }.map(drop)
+        })
+    }
+}
+
+impl VirtualDisk {
+    /// Opens the disk device of this attached virtual disk, or the CD drive of
+    /// an ISO image, for reading and writing. [`Disk::open_read_only`] opens the
+    /// one at [`physical_path`](Self::physical_path) without write access.
+    pub fn disk(&self) -> Result<Disk> {
+        Disk::open(self.physical_path()?)
     }
 
     /// Changes the cache mode of the attached disk.
@@ -822,13 +988,7 @@ impl VirtualDisk {
             cache_mode: cache_mode.0,
         };
         // SAFETY: the IOCTL takes this request.
-        unsafe {
-            ioctl::send(
-                self.as_handle().as_raw_handle(),
-                IOCTL_STORAGE_SET_SURFACE_CACHE_POLICY,
-                &request,
-            )
-        }
+        unsafe { ioctl::send(self.raw(), IOCTL_STORAGE_SET_SURFACE_CACHE_POLICY, &request) }
     }
 }
 
@@ -851,12 +1011,16 @@ pub fn backing_virtual_disk(path: impl AsRef<Path>) -> Result<Option<PathBuf>> {
         .iter()
         .find(|dependency| !dependency.flags.contains(DependencyFlags::PARENT));
     Ok(attached.map(|dependency| {
-        let mut file = PathBuf::from(&dependency.host_volume_name);
-        file.push(
-            dependency
-                .dependent_volume_relative_path
-                .trim_start_matches('\\'),
-        );
-        file
+        let file = &dependency.dependent_volume_relative_path;
+        let volume = &dependency.host_volume_name;
+        if volume.is_empty() {
+            return file.clone();
+        }
+        let mut path = PathBuf::from(volume).into_os_string();
+        if !file.as_os_str().as_encoded_bytes().starts_with(b"\\") {
+            path.push("\\");
+        }
+        path.push(file);
+        path.into()
     }))
 }

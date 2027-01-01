@@ -25,8 +25,12 @@ jobs:
       - run: cargo test $PATCH --all-targets
 
   windows:
-    name: Test (windows-latest)
-    runs-on: windows-latest
+    name: Test (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, windows-2022]
+    runs-on: ${{ matrix.os }}
     defaults:
       run:
         shell: bash
@@ -34,7 +38,15 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - run: cargo test $PATCH --all-targets --no-fail-fast -- --nocapture
-      - run: cargo test $PATCH --doc
+      - if: ${{ !cancelled() }}
+        run: cargo test $PATCH --doc
+      # Windows then leaves the volumes of new disks offline.
+      - if: ${{ !cancelled() }}
+        run: mountvol /N
+        shell: cmd
+      - if: ${{ !cancelled() }}
+        name: The disk tests without automount
+        run: cargo test $PATCH --test device --no-fail-fast -- --nocapture
 
   lint:
     name: Format, clippy and docs
@@ -53,10 +65,12 @@ jobs:
           RUSTDOCFLAGS: -D warnings
       - name: No windows-sys type in the public API
         run: |
-          if grep -rl "windows_sys" target/x86_64-pc-windows-msvc/doc/virtdisk_rs/; then
-            echo "windows-sys appears in the public documentation" >&2
-            exit 1
-          fi
+          cargo doc $PATCH --no-deps --target x86_64-pc-windows-msvc
+          python3 scripts/public-api.py target/x86_64-pc-windows-msvc/doc/virtdisk_rs.json
+        env:
+          # The JSON output isn't stable yet.
+          RUSTC_BOOTSTRAP: 1
+          RUSTDOCFLAGS: -Z unstable-options --output-format json
 
   msrv:
     name: MSRV (1.85)

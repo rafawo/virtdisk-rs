@@ -15,7 +15,7 @@
 //! ```no_run
 //! # #[cfg(not(windows))] fn main() {}
 //! # #[cfg(windows)]
-//! # fn main() -> winerror_rs::Result<()> {
+//! # fn main() -> virtdisk_rs::Result<()> {
 //! use virtdisk_rs::{Merge, VirtualDisk};
 //!
 //! // A 1 GiB dynamic base disk, and a differencing disk on top of it.
@@ -35,8 +35,8 @@
 //!
 //! The API is in `virtdisk.dll`, part of Windows. The crate builds on every
 //! target so code using it can be checked anywhere; the flag and data types
-//! are portable, and everything else is Windows only. Every error is a
-//! [`winerror_rs::Error`].
+//! are portable, and everything else is Windows only. Every error is an
+//! [`Error`], whose code can be compared with those in [`codes`].
 
 pub mod flags;
 pub mod types;
@@ -67,12 +67,13 @@ pub use device::{
 };
 #[cfg(windows)]
 pub use disk::{
-    AttachOptions, CreateOptions, Merge, OpenOptions, ScsiData, ScsiResponse, VirtualDisk,
+    AttachOptions, CreateOptions, Merge, OpenOptions, RawScsi, ScsiResponse, VirtualDisk,
     attached_virtual_disks,
 };
 pub use flags::{
-    AccessMask, AttachFlags, CompactFlags, CreateFlags, DependencyFlags, DependencyQuery,
-    MirrorFlags, OpenFlags, ResizeFlags,
+    AccessMask, ApplySnapshotFlags, AttachFlags, CompactFlags, CreateFlags, DeleteSnapshotFlags,
+    DependencyFlags, DependencyQuery, DiskAttributes, ExpandFlags, ForkFlags, MirrorFlags,
+    ModifyVhdSetFlags, OpenFlags, PartitionAttributes, ResizeFlags, TakeSnapshotFlags,
 };
 #[cfg(windows)]
 pub use format::{FormatOptions, format_volume};
@@ -86,5 +87,7 @@ pub use types::{
     ChangeTracking, DiskFormat, DiskSize, ParentLocation, PhysicalDisk, Progress, ProviderSubtype,
     StorageDependency, StorageType, VENDOR_MICROSOFT,
 };
-pub use winerror_rs::{Error, Result};
+pub use winerror_rs::{Error, HResult, Result, codes};
 pub use winutils_rs::guid::Guid;
+#[cfg(windows)]
+pub use winutils_rs::security::SecurityDescriptor;

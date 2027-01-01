@@ -10,7 +10,7 @@
 
 use core::mem::offset_of;
 use std::os::windows::io::{AsRawHandle, BorrowedHandle};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use windows_sys::Win32::Storage::Vhd as sys;
 use winerror_rs::{Error, Result, codes};
@@ -18,7 +18,10 @@ use winutils_rs::guid::Guid;
 use winutils_rs::wide;
 
 use crate::disk::VirtualDisk;
-use crate::flags::{DependencyFlags, DependencyQuery};
+use crate::flags::{
+    ApplySnapshotFlags, DeleteSnapshotFlags, DependencyFlags, DependencyQuery, ModifyVhdSetFlags,
+    TakeSnapshotFlags,
+};
 use crate::sys::{
     aligned_buffer, check, from_guid, from_storage_type, guid, split_wide, too_small, wide_path,
 };
@@ -97,7 +100,11 @@ impl VirtualDisk {
         })
     }
 
-    /// The disk's unique ID.
+    /// The ID of a VHD. For a VHDX, this is the ID of the data that it has now,
+    /// which changes when the disk is written to, and which the differencing
+    /// disks over it record as their
+    /// [`parent_identifier`](Self::parent_identifier). Use
+    /// [`virtual_disk_id`](Self::virtual_disk_id) to recognize a VHDX.
     pub fn identifier(&self) -> Result<Guid> {
         let info = self.info(sys::GET_VIRTUAL_DISK_INFO_IDENTIFIER)?;
         // SAFETY: as in `size`.
@@ -121,7 +128,8 @@ impl VirtualDisk {
         })
     }
 
-    /// The unique ID of a differencing disk's parent.
+    /// The [`identifier`](Self::identifier) that a differencing disk's parent
+    /// had when the disk was created.
     pub fn parent_identifier(&self) -> Result<Guid> {
         let info = self.info(sys::GET_VIRTUAL_DISK_INFO_PARENT_IDENTIFIER)?;
         // SAFETY: as in `size`.
@@ -160,7 +168,7 @@ impl VirtualDisk {
         Ok(flag(unsafe { info.get().Anonymous.Is4kAligned }))
     }
 
-    /// Whether the disk is loaded by the host, attached or not.
+    /// Whether the disk is attached and in use.
     pub fn is_loaded(&self) -> Result<bool> {
         let info = self.info(sys::GET_VIRTUAL_DISK_INFO_IS_LOADED)?;
         // SAFETY: as in `size`.
@@ -200,8 +208,8 @@ impl VirtualDisk {
         Ok(unsafe { info.get().Anonymous.FragmentationPercentage })
     }
 
-    /// The ID of the disk's contents, which a copy keeps and
-    /// [`identifier`](Self::identifier) does not.
+    /// The ID that a VHDX got when it was created, and that a virtual machine
+    /// sees.
     pub fn virtual_disk_id(&self) -> Result<Guid> {
         let info = self.info(sys::GET_VIRTUAL_DISK_INFO_VIRTUAL_DISK_ID)?;
         // SAFETY: as in `size`.
@@ -239,7 +247,13 @@ impl VirtualDisk {
         check(unsafe { sys::SetVirtualDiskInformation(self.raw(), &info) })
     }
 
-    /// Points a differencing disk at a new path of its parent.
+    /// Points a differencing disk at a new path of its parent, and makes it
+    /// record the [`identifier`](Self::identifier) of the disk there. **Windows
+    /// doesn't check that it's the same parent**, and with another one, the
+    /// disk's data is useless.
+    ///
+    /// The disk has to be opened with [`OpenFlags::NO_PARENTS`](crate::OpenFlags::NO_PARENTS)
+    /// if its parent isn't where it was, and it can't be attached.
     pub fn set_parent_path(&self, parent: impl AsRef<Path>) -> Result<()> {
         let parent = wide_path(parent.as_ref())?;
         self.set(sys::SET_VIRTUAL_DISK_INFO_PARENT_PATH, |info| {
@@ -247,9 +261,9 @@ impl VirtualDisk {
         })
     }
 
-    /// Points a disk in the chain at a new path of its parent. The disk
-    /// itself, the leaf of the chain, is at `child_depth` 1, and its parent
-    /// at 2.
+    /// Points a disk in the chain at a new path of its parent, as
+    /// [`set_parent_path`](Self::set_parent_path) does for the disk itself. That
+    /// one, the leaf of the chain, is at `child_depth` 1, and its parent at 2.
     pub fn set_parent_path_at_depth(
         &self,
         child_depth: u32,
@@ -264,9 +278,27 @@ impl VirtualDisk {
         })
     }
 
-    /// Points a differencing disk at the parent with this linkage ID and path.
+    /// Points a differencing disk at the parent with this linkage ID, the
+    /// parent's [`identifier`](Self::identifier), and this path, which starts at
+    /// the folder of the disk itself: `base.vhdx` or `..\parents\base.vhdx`.
+    ///
+    /// The disk then only has this relative path of its parent. Windows looks for
+    /// the parent when the disk is opened the next time, and that fails with
+    /// `ERROR_FILE_CORRUPT` if there is none, or one with another ID.
     pub fn set_parent_locator(&self, linkage_id: Guid, parent: impl AsRef<Path>) -> Result<()> {
-        let parent = wide_path(parent.as_ref())?;
+        let parent = parent.as_ref();
+        // Windows stores any path as the relative one.
+        let starts_elsewhere = matches!(
+            parent.components().next(),
+            None | Some(Component::Prefix(_) | Component::RootDir)
+        );
+        if starts_elsewhere {
+            return Err(Error::with_detail(
+                codes::E_INVALIDARG,
+                format!("{parent:?} isn't a path from the disk's folder"),
+            ));
+        }
+        let parent = wide::argument(parent)?;
         self.set(sys::SET_VIRTUAL_DISK_INFO_PARENT_LOCATOR, |info| {
             info.ParentLocator = sys::SET_VIRTUAL_DISK_INFO_0_1 {
                 LinkageId: guid(linkage_id),
@@ -275,21 +307,23 @@ impl VirtualDisk {
         })
     }
 
-    /// Sets the disk's unique ID.
+    /// Sets the disk's [`identifier`](Self::identifier). For a VHDX, use
+    /// [`set_virtual_disk_id`](Self::set_virtual_disk_id).
     pub fn set_identifier(&self, id: Guid) -> Result<()> {
         self.set(sys::SET_VIRTUAL_DISK_INFO_IDENTIFIER, |info| {
             info.UniqueIdentifier = guid(id)
         })
     }
 
-    /// Sets the physical sector size a VHD reports, 512 or 4096.
+    /// Sets the physical sector size that a VHDX file reports, 512 or 4096. A
+    /// `.vhd` can't change it.
     pub fn set_physical_sector_size(&self, bytes: u32) -> Result<()> {
         self.set(sys::SET_VIRTUAL_DISK_INFO_PHYSICAL_SECTOR_SIZE, |info| {
             info.VhdPhysicalSectorSize = bytes
         })
     }
 
-    /// Sets the ID of the disk's contents.
+    /// Sets a VHDX's [`virtual_disk_id`](Self::virtual_disk_id).
     pub fn set_virtual_disk_id(&self, id: Guid) -> Result<()> {
         self.set(sys::SET_VIRTUAL_DISK_INFO_VIRTUAL_DISK_ID, |info| {
             info.VirtualDiskId = guid(id)
@@ -360,65 +394,58 @@ impl VirtualDisk {
     }
 
     /// Takes a snapshot of a VHD set, with the ID `snapshot`. It is read-only,
-    /// or with `writeable` one that can be written to as well.
+    /// unless `flags` say otherwise.
     /// [`OpenOptions::snapshot_id`](crate::OpenOptions::snapshot_id) opens it.
-    pub fn take_snapshot(&self, snapshot: Guid, writeable: bool) -> Result<()> {
+    pub fn take_snapshot(&self, snapshot: Guid, flags: TakeSnapshotFlags) -> Result<()> {
         let mut parameters = sys::TAKE_SNAPSHOT_VHDSET_PARAMETERS {
             Version: sys::TAKE_SNAPSHOT_VHDSET_VERSION_1,
             ..Default::default()
         };
         parameters.Anonymous.Version1.SnapshotId = guid(snapshot);
-        let flags = if writeable {
-            sys::TAKE_SNAPSHOT_VHDSET_FLAG_WRITEABLE
-        } else {
-            sys::TAKE_SNAPSHOT_VHDSET_FLAG_NONE
-        };
+        let flags = flags.bits() as i32;
         // SAFETY: the handle is valid and the parameters live for the call.
         check(unsafe { sys::TakeSnapshotVhdSet(self.raw(), &parameters, flags) })
     }
 
-    /// Deletes a snapshot of a VHD set. `persist_rct` leaves a reference
-    /// point behind, so that the changes since the snapshot can still be
-    /// queried. It needs [change tracking](Self::set_change_tracking) to be on.
+    /// Deletes a snapshot of a VHD set.
     ///
     /// This succeeds too if there is no such snapshot.
-    pub fn delete_snapshot(&self, snapshot: Guid, persist_rct: bool) -> Result<()> {
+    pub fn delete_snapshot(&self, snapshot: Guid, flags: DeleteSnapshotFlags) -> Result<()> {
         let mut parameters = sys::DELETE_SNAPSHOT_VHDSET_PARAMETERS {
             Version: sys::DELETE_SNAPSHOT_VHDSET_VERSION_1,
             ..Default::default()
         };
         parameters.Anonymous.Version1.SnapshotId = guid(snapshot);
-        let flags = if persist_rct {
-            sys::DELETE_SNAPSHOT_VHDSET_FLAG_PERSIST_RCT
-        } else {
-            sys::DELETE_SNAPSHOT_VHDSET_FLAG_NONE
-        };
+        let flags = flags.bits() as i32;
         // SAFETY: as in `take_snapshot`.
         check(unsafe { sys::DeleteSnapshotVhdSet(self.raw(), &parameters, flags) })
     }
 
-    /// Goes back to `snapshot`. `writeable` says that it's a writable one. It's
-    /// a read-only one from then on, as the current state builds on it.
+    /// Goes back to `snapshot`, whose kind has to be in `flags`. It's a
+    /// read-only one from then on, as the current state builds on it.
     ///
     /// The data since the last snapshot is kept as a writable snapshot with the
-    /// ID `keep_current_as`, and is lost without one.
+    /// ID `keep_current_as`. **Without one, it's lost.**
     pub fn apply_snapshot(
         &self,
         snapshot: Guid,
         keep_current_as: Option<Guid>,
-        writeable: bool,
+        flags: ApplySnapshotFlags,
     ) -> Result<()> {
+        if keep_current_as == Some(Guid::NIL) {
+            // Windows takes it for none.
+            return Err(Error::with_detail(
+                codes::E_INVALIDARG,
+                "a snapshot can't have the nil ID",
+            ));
+        }
         let mut parameters = sys::APPLY_SNAPSHOT_VHDSET_PARAMETERS {
             Version: sys::APPLY_SNAPSHOT_VHDSET_VERSION_1,
             ..Default::default()
         };
         parameters.Anonymous.Version1.SnapshotId = guid(snapshot);
         parameters.Anonymous.Version1.LeafSnapshotId = guid(keep_current_as.unwrap_or(Guid::NIL));
-        let flags = if writeable {
-            sys::APPLY_SNAPSHOT_VHDSET_FLAG_WRITEABLE
-        } else {
-            sys::APPLY_SNAPSHOT_VHDSET_FLAG_NONE
-        };
+        let flags = flags.bits() as i32;
         // SAFETY: as in `take_snapshot`.
         check(unsafe { sys::ApplySnapshotVhdSet(self.raw(), &parameters, flags) })
     }
@@ -426,7 +453,7 @@ impl VirtualDisk {
     fn modify_vhdset(
         &self,
         version: sys::MODIFY_VHDSET_VERSION,
-        writeable: bool,
+        flags: ModifyVhdSetFlags,
         fill: impl FnOnce(&mut sys::MODIFY_VHDSET_PARAMETERS_0),
     ) -> Result<()> {
         let mut parameters = sys::MODIFY_VHDSET_PARAMETERS {
@@ -434,48 +461,66 @@ impl VirtualDisk {
             ..Default::default()
         };
         fill(&mut parameters.Anonymous);
-        let flags = if writeable {
-            sys::MODIFY_VHDSET_FLAG_WRITEABLE_SNAPSHOT
-        } else {
-            sys::MODIFY_VHDSET_FLAG_NONE
-        };
+        let flags = flags.bits() as i32;
         // SAFETY: as in `take_snapshot`; any path lives for the call.
         check(unsafe { sys::ModifyVhdSet(self.raw(), &parameters, flags) })
     }
 
-    /// Records a new file path for a snapshot of a VHD set. `writeable` says
-    /// that it is a writable one.
-    pub fn set_snapshot_path(
+    /// Records that the file of a snapshot of a VHD set has another name now.
+    /// All files of a set are in its folder, so `file_name` has none.
+    ///
+    /// Without that file, the set only opens with
+    /// [`OpenFlags::VHDSET_FILE_ONLY`](crate::OpenFlags::VHDSET_FILE_ONLY), which
+    /// is enough for this. The files that build on a renamed one need to know it
+    /// too, see [`set_parent_path`](Self::set_parent_path).
+    pub fn set_snapshot_file(
         &self,
         snapshot: Guid,
-        path: impl AsRef<Path>,
-        writeable: bool,
+        file_name: impl AsRef<Path>,
+        flags: ModifyVhdSetFlags,
     ) -> Result<()> {
-        let path = wide_path(path.as_ref())?;
-        self.modify_vhdset(sys::MODIFY_VHDSET_SNAPSHOT_PATH, writeable, |p| {
+        let name = wide_file_name(file_name.as_ref())?;
+        self.modify_vhdset(sys::MODIFY_VHDSET_SNAPSHOT_PATH, flags, |p| {
             p.SnapshotPath = sys::MODIFY_VHDSET_PARAMETERS_0_0 {
                 SnapshotId: guid(snapshot),
-                SnapshotFilePath: path.as_ptr(),
+                SnapshotFilePath: name.as_ptr(),
             };
         })
     }
 
     /// Removes a snapshot's entry from a VHD set without touching its file.
-    /// `writeable` says that it is a writable snapshot.
-    pub fn remove_snapshot_entry(&self, snapshot: Guid, writeable: bool) -> Result<()> {
-        self.modify_vhdset(sys::MODIFY_VHDSET_REMOVE_SNAPSHOT, writeable, |p| {
+    pub fn remove_snapshot_entry(&self, snapshot: Guid, flags: ModifyVhdSetFlags) -> Result<()> {
+        self.modify_vhdset(sys::MODIFY_VHDSET_REMOVE_SNAPSHOT, flags, |p| {
             p.SnapshotId = guid(snapshot)
         })
     }
 
-    /// Records a new file path for the current state of a VHD set, the disk
-    /// that writes go to.
-    pub fn set_default_snapshot_path(&self, path: impl AsRef<Path>) -> Result<()> {
-        let path = wide_path(path.as_ref())?;
-        self.modify_vhdset(sys::MODIFY_VHDSET_DEFAULT_SNAPSHOT_PATH, false, |p| {
-            p.DefaultFilePath = path.as_ptr()
-        })
+    /// Like [`set_snapshot_file`](Self::set_snapshot_file), for the file with the
+    /// current state of the set, which is the one that is written to.
+    ///
+    /// While that file is missing, don't open two snapshots of the set at once.
+    /// Windows then keeps the set's file open, and this can't change it any more
+    /// (seen on Windows Server 2022 and 2025).
+    pub fn set_default_snapshot_file(&self, file_name: impl AsRef<Path>) -> Result<()> {
+        let name = wide_file_name(file_name.as_ref())?;
+        let (version, flags) = (
+            sys::MODIFY_VHDSET_DEFAULT_SNAPSHOT_PATH,
+            ModifyVhdSetFlags::empty(),
+        );
+        self.modify_vhdset(version, flags, |p| p.DefaultFilePath = name.as_ptr())
     }
+}
+
+/// The name of a file without its folder, NUL-terminated.
+fn wide_file_name(name: &Path) -> Result<Vec<u16>> {
+    let mut parts = name.components();
+    let (Some(Component::Normal(name)), None) = (parts.next(), parts.next()) else {
+        return Err(Error::with_detail(
+            codes::E_INVALIDARG,
+            format!("{name:?} isn't the name of a file without its folder"),
+        ));
+    };
+    wide::argument(name)
 }
 
 const fn sys_guid_nil() -> windows_sys::core::GUID {
@@ -487,7 +532,9 @@ const fn sys_guid_nil() -> windows_sys::core::GUID {
 /// it, without.
 ///
 /// `object` is a handle to a volume (`\\.\C:`) or a folder on it, or to a disk
-/// with [`DependencyQuery::DISK_HANDLE`].
+/// with [`DependencyQuery::DISK_HANDLE`]. With
+/// [`DependencyQuery::HOST_VOLUMES`], one that isn't on a virtual disk fails with
+/// `ERROR_VIRTDISK_NOT_VIRTUAL_DISK`.
 pub fn storage_dependencies(
     object: BorrowedHandle<'_>,
     query: DependencyQuery,
@@ -519,14 +566,13 @@ pub fn storage_dependencies(
         // entries after it, whose strings point into the same buffer.
         let entries = unsafe {
             let count = (*info).NumberEntries as usize;
-            let first = core::ptr::addr_of!((*info).Anonymous.Version2Entries)
+            let first = (&raw const (*info).Anonymous.Version2Entries)
                 .cast::<sys::STORAGE_DEPENDENCY_INFO_TYPE_2>();
             core::slice::from_raw_parts(first, count)
         };
-        let text = |ptr: *mut u16| {
-            // SAFETY: each string is null or NUL-terminated inside the buffer.
-            unsafe { wide::from_wide_ptr_lossy(ptr) }
-        };
+        // SAFETY: each string is null or NUL-terminated inside the buffer.
+        let units = |ptr: *mut u16| unsafe { wide::wide_slice(ptr) };
+        let text = |ptr| wide::from_wide_lossy(units(ptr));
         return Ok(entries
             .iter()
             .map(|entry| StorageDependency {
@@ -537,7 +583,10 @@ pub fn storage_dependencies(
                 device_name: text(entry.DependencyDeviceName),
                 host_volume_name: text(entry.HostVolumeName),
                 dependent_volume_name: text(entry.DependentVolumeName),
-                dependent_volume_relative_path: text(entry.DependentVolumeRelativePath),
+                dependent_volume_relative_path: wide::os_from_wide(units(
+                    entry.DependentVolumeRelativePath,
+                ))
+                .into(),
             })
             .collect());
     }

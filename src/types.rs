@@ -120,6 +120,7 @@ impl Default for StorageType {
 
 /// How a virtual disk stores its data.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub enum ProviderSubtype {
     /// The file is allocated in full.
     Fixed,
@@ -145,6 +146,7 @@ impl ProviderSubtype {
 
 /// The sizes of a virtual disk, in bytes.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub struct DiskSize {
     /// The size the guest or host sees.
     pub virtual_size: u64,
@@ -158,6 +160,7 @@ pub struct DiskSize {
 
 /// The sector layout of the disk a virtual disk's file is on.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub struct PhysicalDisk {
     /// Logical sector size in bytes.
     pub logical_sector_size: u32,
@@ -169,6 +172,7 @@ pub struct PhysicalDisk {
 
 /// Where a differencing disk's parent is.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub struct ParentLocation {
     /// Whether the parent was found. If so, `paths` holds its one path;
     /// otherwise every path the disk tried.
@@ -179,6 +183,7 @@ pub struct ParentLocation {
 
 /// The resilient change tracking (RCT) state of a virtual disk.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub struct ChangeTracking {
     /// Whether change tracking is on.
     pub enabled: bool,
@@ -192,6 +197,7 @@ pub struct ChangeTracking {
 /// A virtual disk that a volume or disk is on, or whose file is on it, as
 /// [`storage_dependencies`](crate::storage_dependencies) reports it.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub struct StorageDependency {
     /// What kind of virtual disk it is.
     pub flags: DependencyFlags,
@@ -212,25 +218,44 @@ pub struct StorageDependency {
     pub dependent_volume_name: String,
     /// The virtual disk's file on `host_volume_name`, such as
     /// `\disks\data.vhdx`.
-    pub dependent_volume_relative_path: String,
+    pub dependent_volume_relative_path: PathBuf,
 }
 
 /// The progress of an asynchronous operation (`VIRTUAL_DISK_PROGRESS`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub struct Progress {
-    /// The Win32 status: `ERROR_IO_PENDING` while running, 0 once done.
+    /// `ERROR_IO_PENDING` (997) while the operation runs, and then its result: 0
+    /// for success, or another Win32 error code.
     pub status: u32,
-    /// How far the operation is.
+    /// How far the operation is, while it runs.
     pub current: u64,
-    /// The value `current` reaches when the operation is done.
+    /// The value that `current` has once all the work is done. Before the
+    /// operation knows it, this is 0.
     pub total: u64,
 }
 
+/// The status of an operation that runs.
+const ERROR_IO_PENDING: u32 = 997;
+
 impl Progress {
-    /// The progress as a fraction from 0 to 1, or `None` before the operation
-    /// knows its total.
+    /// The progress as a fraction from 0 to 1, or `None` if the operation
+    /// doesn't know its total yet, or failed. It can go back a little.
     pub fn fraction(&self) -> Option<f64> {
-        (self.total != 0).then_some(self.current as f64 / self.total as f64)
+        match self.status {
+            0 => Some(1.0),
+            ERROR_IO_PENDING if self.total != 0 => Some(self.current as f64 / self.total as f64),
+            _ => None,
+        }
+    }
+
+    /// Whether all the work is done. An operation can go on after that: a mirror
+    /// and a fork write to both files until they're told to switch to the copy.
+    pub fn is_complete(&self) -> bool {
+        match self.status {
+            ERROR_IO_PENDING => self.total != 0 && self.current == self.total,
+            status => status == 0,
+        }
     }
 }
 
@@ -274,16 +299,20 @@ mod tests {
     }
 
     #[test]
-    fn progress_fraction() {
-        assert_eq!(
-            Progress {
-                status: 0,
-                current: 1,
-                total: 4
-            }
-            .fraction(),
-            Some(0.25)
-        );
-        assert_eq!(Progress::default().fraction(), None);
+    fn progress_of_an_operation() {
+        let of = |status, current, total| {
+            let progress = Progress {
+                status,
+                current,
+                total,
+            };
+            (progress.fraction(), progress.is_complete())
+        };
+        assert_eq!(of(997, 0, 0), (None, false));
+        assert_eq!(of(997, 1, 4), (Some(0.25), false));
+        assert_eq!(of(997, 4, 4), (Some(1.0), true));
+        assert_eq!(of(0, 0, 0), (Some(1.0), true));
+        // ERROR_DISK_FULL
+        assert_eq!(of(112, 4, 4), (None, false));
     }
 }
