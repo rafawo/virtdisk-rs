@@ -36,7 +36,8 @@
 //! The API is in `virtdisk.dll`, part of Windows. The crate builds on every
 //! target so code using it can be checked anywhere; the flag and data types
 //! are portable, and everything else is Windows only. Every error is an
-//! [`Error`], whose code can be compared with those in [`codes`].
+//! [`Error`], whose code can be compared with those in [`codes`]. It often has
+//! a detail, which `{error:#}` prints too.
 
 pub mod flags;
 pub mod types;

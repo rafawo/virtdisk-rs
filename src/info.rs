@@ -570,9 +570,18 @@ pub fn storage_dependencies(
                 .cast::<sys::STORAGE_DEPENDENCY_INFO_TYPE_2>();
             core::slice::from_raw_parts(first, count)
         };
-        // SAFETY: each string is null or NUL-terminated inside the buffer.
-        let units = |ptr: *mut u16| unsafe { wide::wide_slice(ptr) };
-        let text = |ptr| wide::from_wide_lossy(units(ptr));
+        let path = |ptr: *mut u16| {
+            // SAFETY: each string is null or NUL-terminated inside the buffer.
+            PathBuf::from(wide::os_from_wide(unsafe { wide::wide_slice(ptr) }))
+        };
+        // Windows leaves the last backslash out, which makes it the device.
+        let volume = |ptr| {
+            let mut volume = path(ptr).into_os_string();
+            if !volume.is_empty() {
+                volume.push("\\");
+            }
+            PathBuf::from(volume)
+        };
         return Ok(entries
             .iter()
             .map(|entry| StorageDependency {
@@ -580,13 +589,10 @@ pub fn storage_dependencies(
                 provider_flags: entry.ProviderSpecificFlags,
                 storage_type: from_storage_type(entry.VirtualStorageType),
                 ancestor_level: entry.AncestorLevel,
-                device_name: text(entry.DependencyDeviceName),
-                host_volume_name: text(entry.HostVolumeName),
-                dependent_volume_name: text(entry.DependentVolumeName),
-                dependent_volume_relative_path: wide::os_from_wide(units(
-                    entry.DependentVolumeRelativePath,
-                ))
-                .into(),
+                device_name: path(entry.DependencyDeviceName),
+                host_volume_name: volume(entry.HostVolumeName),
+                dependent_volume_name: volume(entry.DependentVolumeName),
+                dependent_volume_relative_path: path(entry.DependentVolumeRelativePath),
             })
             .collect());
     }

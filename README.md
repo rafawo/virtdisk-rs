@@ -56,7 +56,7 @@ merge.wait()?;
 - An `Operation` owns the `OVERLAPPED`, the event and the parameters that the system uses, and a handle to its disk, so it can be stored next to the disk or sent to another thread. Dropping it before it finishes cancels the operation and waits, so nothing outlives the memory the system writes to. Windows cancels an operation when the thread that started it ends, so start one on a thread that lives long enough.
 - What the helpers choose, the caller can choose too: `Disk::format` makes the usual partitions and formats the last one, and `initialize_gpt`, `set_partitions`, `wait_for_volume_on`, `Volume::set_online` and `format_volume` are its steps.
 - Reading and waiting change nothing. Windows leaves new disks or volumes offline if its settings say so (`san` in `diskpart`, `mountvol /N`), and only the functions that say so bring them online.
-- Every error is a [`winerror_rs::Error`](https://docs.rs/winerror-rs), which carries the Win32 code as an `HRESULT` and its system message. The VHD specific codes, such as `ERROR_VHD_INVALID_FILE_SIZE`, are in `winerror_rs::codes`.
+- Every error is a [`winerror_rs::Error`](https://docs.rs/winerror-rs), which carries the Win32 code as an `HRESULT` and its system message, and often what the crate was doing: `{error:#}` prints that too. The VHD specific codes, such as `ERROR_VHD_INVALID_FILE_SIZE`, are in `winerror_rs::codes`.
 - Formatting goes through `FormatEx2` from fmifs.dll, whose callback has no context pointer. The result reaches the caller through a channel behind a static `Mutex`, and formats in one process run one at a time.
 - Microsoft doesn't document `FormatEx2`, nor the two storage IOCTLs behind `AttachOptions::cache_mode` and `set_cache_mode`. Everything else uses documented APIs.
 - The crate builds on every target, so code using it can be checked anywhere. The flag and data types are portable; everything that calls VirtDisk is Windows only.
@@ -99,7 +99,7 @@ merge.wait()?;
 | `diskutilities::Disk::open(path, access, flags)` | `Disk::open(path)`, or `Disk::from_handle` |
 | `wrap_handle`, `release_handle`, `get_handle` | `from_raw_handle` or `from_handle`, `into_raw_handle`, `as_raw_handle` or `as_handle` |
 | `Disk::force_online`, `force_online_disk` | `Disk::set_online` |
-| `Disk::volume_path`, `volume_path_disk` | `Disk::bring_volume_online(timeout)`, or `Disk::wait_for_volume` and `Disk::volumes`, which leave everything as it is |
+| `Disk::volume_path`, `volume_path_disk` | `Disk::bring_volume_online(timeout)`, or `Disk::wait_for_volume` and `Disk::volumes`, which leave everything as it is. Their paths end with a backslash |
 | `Disk::format(fs) -> PartitionInfo` | `Disk::format(fs) -> FormattedVolume`, with public fields |
 | `force_online_volume` | `Volume::open(path)?.set_online()`, after `set_offline()` to do all that the old function did |
 | `get_ntfsinfo`, which parsed `fsutil` output | `Volume::ntfs_info`, from `FSCTL_GET_NTFS_VOLUME_DATA` |
@@ -140,6 +140,7 @@ A rewrite on [windows-sys](https://crates.io/crates/windows-sys) 0.101 with owne
 - Relative paths are made absolute before Windows gets them, except for `set_parent_locator` and the files of a VHD set, where Windows needs a path from the disk's folder. A path with a null character is an error instead of a shorter path.
 - `expand_volume` works with sectors of 4096 bytes, and changes nothing if the volume doesn't have NTFS. An error of `format_volume` says why: the old one was always the same. A label that the file system can't have is an error too, where Windows formats the volume without one.
 - Only the functions that say so bring a disk or volume online. The old `volume_path` always did it.
+- The path of a volume ends with a backslash, and is a `PathBuf`: it's the volume's root folder, whose files can be listed. Without it, it was the volume's device.
 - `VirtualDisk`, `Disk` and `Volume` implement `AsRawHandle`, `IntoRawHandle`, `FromRawHandle` and `From<OwnedHandle>`, so a handle can be given up or taken over. `T::borrow` wraps a handle the caller doesn't own as a `Borrowed<T>`, which has every method of `T` and never closes it. Dropping a `VirtualDisk` attached without `PERMANENT_LIFETIME` detaches it, as before; the docs now say so.
 - `notify::DeviceNotification` reports device interface arrivals and removals to a Rust closure. It and the format helper move here from winutils-rs, which no longer has them.
 - `Volume::ntfs_info` reads `FSCTL_GET_NTFS_VOLUME_DATA` instead of parsing `fsutil` output, which changed format and broke volume expansion. Waiting for a volume takes the full timeout, which the old loop did not. `bring_volume_online` also brings back the volumes that Windows Server 2022 can lose if several disks with the same ID come and go at the same time.

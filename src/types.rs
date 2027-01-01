@@ -211,13 +211,15 @@ pub struct StorageDependency {
     pub ancestor_level: u32,
     /// The device that the virtual disk is attached as, such as
     /// `\\.\PhysicalDrive2`.
-    pub device_name: String,
-    /// The volume that the virtual disk's file is on, as `\\?\Volume{..}`.
-    pub host_volume_name: String,
-    /// The volume on the virtual disk, if the question was about one.
-    pub dependent_volume_name: String,
+    pub device_name: PathBuf,
+    /// The volume that the virtual disk's file is on, as `\\?\Volume{..}\`.
+    /// Empty if Windows only knows the file's path on a share.
+    pub host_volume_name: PathBuf,
+    /// The volume on the virtual disk, as `\\?\Volume{..}\`. Empty if the
+    /// question wasn't about one.
+    pub dependent_volume_name: PathBuf,
     /// The virtual disk's file on `host_volume_name`, such as
-    /// `\disks\data.vhdx`.
+    /// `\disks\data.vhdx`, or its whole path on a share.
     pub dependent_volume_relative_path: PathBuf,
 }
 

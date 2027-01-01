@@ -11,10 +11,12 @@
 // Each of the test programs uses a part of this.
 #![allow(dead_code)]
 
+use std::os::windows::io::{AsRawHandle, BorrowedHandle, FromRawHandle, OwnedHandle};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use virtdisk_rs::{AttachFlags, VirtualDisk, attached_virtual_disks};
+use windows_sys::Win32::System::IO::{CreateIoCompletionPort, GetQueuedCompletionStatus};
 use winutils_rs::security::Token;
 
 pub const MIB: u64 = 1024 * 1024;
@@ -75,6 +77,29 @@ pub fn attach(disk: &VirtualDisk) -> Attached<'_> {
     let options = disk.attach().flags(AttachFlags::NO_DRIVE_LETTER);
     options.attach().expect("attach the disk");
     Attached(disk)
+}
+
+/// A completion port, as a program can have one for its own calls with a handle.
+pub struct CompletionPort(OwnedHandle);
+
+impl CompletionPort {
+    pub fn new(handle: BorrowedHandle<'_>) -> Self {
+        // SAFETY: the handle is open, and null asks for a new port.
+        let port =
+            unsafe { CreateIoCompletionPort(handle.as_raw_handle(), core::ptr::null_mut(), 0, 1) };
+        assert!(!port.is_null(), "{}", std::io::Error::last_os_error());
+        // SAFETY: the port is new, and nothing else owns it.
+        Self(unsafe { OwnedHandle::from_raw_handle(port) })
+    }
+
+    /// Whether the port has got a call, and takes it out.
+    pub fn got_one(&self) -> bool {
+        let (mut bytes, mut key, mut call) = (0, 0, core::ptr::null_mut());
+        let port = self.0.as_raw_handle();
+        // SAFETY: the port is open, and the results are writable.
+        unsafe { GetQueuedCompletionStatus(port, &mut bytes, &mut key, &mut call, 100) };
+        !call.is_null()
+    }
 }
 
 /// Whether both paths end in the same file of the same folder. The path of the

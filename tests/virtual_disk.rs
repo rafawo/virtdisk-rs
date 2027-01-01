@@ -19,13 +19,14 @@ use std::os::windows::io::AsHandle;
 use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
-use common::{MIB, Scratch, is_admin, is_attached, same_file};
+use common::{CompletionPort, MIB, Scratch, is_admin, is_attached, same_file};
 use virtdisk_rs::{
     AccessMask, ApplySnapshotFlags, AttachFlags, CompactFlags, CreateFlags, DeleteSnapshotFlags,
     DependencyQuery, DiskAttributes, DiskFormat, ExpandFlags, ForkFlags, Guid, Merge, MirrorFlags,
     ModifyVhdSetFlags, OpenFlags, Operation, Partition, ProviderSubtype, ResizeFlags,
     SecurityDescriptor, StorageType, TakeSnapshotFlags, VirtualDisk, codes, storage_dependencies,
 };
+use winutils_rs::sync::{Event, Wait};
 
 fn dynamic_vhdx(path: &Path, size: u64) -> VirtualDisk {
     VirtualDisk::create(path)
@@ -198,6 +199,20 @@ fn vhdx_resizes_in_the_background() {
     );
 }
 
+/// Nobody who reads from the caller's port would know this crate's calls.
+#[test]
+fn leaves_the_completion_port_of_a_handle_alone() {
+    let scratch = Scratch::new("port");
+    let disk = dynamic_vhdx(&scratch.path("disk.vhdx"), 64 * MIB);
+    let port = CompletionPort::new(disk.as_handle());
+    let disk = VirtualDisk::borrow(disk.as_handle());
+    let operation = disk.resize_async(128 * MIB, ResizeFlags::empty()).unwrap();
+    operation.wait().unwrap();
+    disk.resize(192 * MIB, ResizeFlags::empty()).unwrap();
+    assert_eq!(disk.size().unwrap().virtual_size, 192 * MIB);
+    assert!(!port.got_one());
+}
+
 #[test]
 fn a_cancelled_operation_keeps_its_result() {
     let scratch = Scratch::new("cancel");
@@ -208,12 +223,18 @@ fn a_cancelled_operation_keeps_its_result() {
         .unwrap();
     assert!(!mirror.wait_timeout(Duration::from_millis(200)).unwrap());
     assert!(!mirror.is_finished());
+    // The caller gets the event, but only Windows can set it.
+    let event = Event::from(mirror.event().try_clone_to_owned().unwrap());
+    let error = event.set().unwrap_err();
+    assert_eq!(error.code(), codes::ERROR_ACCESS_DENIED, "{error:?}");
+    assert_eq!(event.wait(Some(Duration::ZERO)).unwrap(), Wait::TimedOut);
     mirror.cancel().unwrap();
     for _ in 0..2 {
         let error = mirror.wait_timeout(Duration::from_secs(60)).unwrap_err();
         assert_eq!(error.code(), codes::ERROR_OPERATION_ABORTED, "{error:?}");
     }
     assert!(mirror.is_finished());
+    assert_eq!(event.wait(Some(Duration::ZERO)).unwrap(), Wait::Signaled);
     // There's nothing left to cancel, which isn't an error.
     mirror.cancel().unwrap();
     let error = mirror.wait().unwrap_err();
