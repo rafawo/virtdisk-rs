@@ -13,7 +13,7 @@ use std::path::Path;
 use windows_sys::Win32::Foundation::{ERROR_INSUFFICIENT_BUFFER, ERROR_MORE_DATA, WIN32_ERROR};
 use windows_sys::Win32::Storage::Vhd as sys;
 use windows_sys::core::GUID;
-use winerror_rs::{Error, Result, codes};
+use winerror_rs::{Error, Result};
 use winutils_rs::guid::Guid;
 use winutils_rs::wide;
 
@@ -34,38 +34,24 @@ pub(crate) fn too_small(code: WIN32_ERROR) -> bool {
     matches!(code, ERROR_INSUFFICIENT_BUFFER | ERROR_MORE_DATA)
 }
 
-/// Encodes a path for a `PCWSTR` argument.
+/// Encodes the path of a file for a `PCWSTR` argument, as an absolute one: a
+/// virtual disk remembers the path of its parent, and a background operation can
+/// use its path when the program has another current folder.
 pub(crate) fn wide_path(path: &Path) -> Result<Vec<u16>> {
-    let wide = wide::os_to_wide(path.as_os_str());
-    if wide[..wide.len() - 1].contains(&0) {
-        return Err(Error::with_detail(
-            codes::E_INVALIDARG,
-            format!("the path {} contains a NUL character", path.display()),
-        ));
-    }
-    Ok(wide)
+    let absolute = std::path::absolute(path)
+        .map_err(|error| Error::from(error).context(format_args!("the path {path:?}")))?;
+    wide::argument(absolute)
 }
 
 /// Encodes the path of a volume or another device. A trailing backslash is
 /// dropped, since with it the path names the root folder instead of the
 /// device.
 pub(crate) fn wide_device(path: &Path) -> Result<Vec<u16>> {
-    let mut wide = wide_path(path)?;
+    let mut wide = wide::argument(path)?;
     if wide.ends_with(&[u16::from(b'\\'), 0]) {
         wide.remove(wide.len() - 2);
     }
     Ok(wide)
-}
-
-/// Encodes text for a `PCWSTR` argument.
-pub(crate) fn wide_str(text: &str) -> Result<Vec<u16>> {
-    if text.contains('\0') {
-        return Err(Error::with_detail(
-            codes::E_INVALIDARG,
-            format!("{text:?} contains a NUL character"),
-        ));
-    }
-    Ok(wide::to_wide(text))
 }
 
 /// A pointer for an optional `PCWSTR` argument.

@@ -9,8 +9,7 @@
 //! Operations that run in the background.
 
 use std::any::Any;
-use std::marker::PhantomData;
-use std::os::windows::io::{AsHandle, AsRawHandle, FromRawHandle, OwnedHandle};
+use std::os::windows::io::{AsHandle, AsRawHandle, BorrowedHandle, FromRawHandle, OwnedHandle};
 use std::ptr::NonNull;
 use std::time::Duration;
 
@@ -31,21 +30,23 @@ use crate::types::Progress;
 /// of [`VirtualDisk`], and the new disk for
 /// [`CreateOptions::create_async`](crate::CreateOptions::create_async).
 ///
-/// An operation on a disk borrows it, so the disk stays open while the
-/// operation runs. Dropping an operation that hasn't finished cancels it and
-/// waits for the cancellation, so that it never outlives the memory it uses.
+/// Dropping an operation that hasn't finished cancels it and waits for the
+/// cancellation, so that it never outlives the memory it uses. Windows also
+/// cancels an operation once the thread that started it ends. The operation
+/// itself can move to other threads, and be stored anywhere.
 ///
-/// Windows also cancels an operation once the thread that started it ends. The
-/// operation itself can move to other threads.
+/// An operation has a handle of its own to the disk, so the disk stays open, and
+/// attached, until the operation is gone as well as the [`VirtualDisk`].
 #[must_use = "dropping an operation cancels it"]
-pub struct Operation<'a, T = ()> {
-    // Dropped before `output`, which can be the disk that it works on.
+pub struct Operation<T = ()> {
+    // Dropped before the handle, which it uses.
     pending: Pending,
-    output: T,
-    _disk: PhantomData<&'a VirtualDisk>,
+    disk: OwnedHandle,
+    /// Makes what `wait` returns of the handle to the disk.
+    output: fn(OwnedHandle) -> T,
 }
 
-impl<T> core::fmt::Debug for Operation<'_, T> {
+impl<T> core::fmt::Debug for Operation<T> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("Operation")
             .field("finished", &self.is_finished())
@@ -53,27 +54,29 @@ impl<T> core::fmt::Debug for Operation<'_, T> {
     }
 }
 
-impl<'a> Operation<'a> {
-    /// Starts an operation on `disk`. `start` gets the parameters and the
-    /// `OVERLAPPED` for the VirtDisk function, which both stay where they are
-    /// until the operation has finished, and returns the function's result.
+impl Operation {
+    /// Starts an operation on `disk`. `start` gets the handle, the parameters
+    /// and the `OVERLAPPED` for the VirtDisk function, which all stay as they
+    /// are until the operation has finished, and returns the function's result.
     pub(crate) fn start<P: 'static>(
-        disk: &'a VirtualDisk,
+        disk: &VirtualDisk,
         parameters: P,
-        start: impl FnOnce(&P, *mut OVERLAPPED) -> WIN32_ERROR,
+        start: impl FnOnce(HANDLE, &P, *mut OVERLAPPED) -> WIN32_ERROR,
     ) -> Result<Self> {
+        let disk = disk.handle.try_clone()?;
         let pending = Pending::start(parameters, |parameters, overlapped| {
-            (disk.raw(), start(parameters, overlapped))
+            let disk = disk.as_raw_handle();
+            (disk, start(disk, parameters, overlapped))
         })?;
         Ok(Self {
             pending,
-            output: (),
-            _disk: PhantomData,
+            disk,
+            output: drop,
         })
     }
 }
 
-impl Operation<'static, VirtualDisk> {
+impl Operation<VirtualDisk> {
     /// Starts to create a disk. `start` is as in [`Operation::start`], and also
     /// gets where `CreateVirtualDisk` puts the new disk's handle.
     pub(crate) fn create<P: 'static>(
@@ -85,18 +88,17 @@ impl Operation<'static, VirtualDisk> {
             let result = start(parameters, overlapped, &mut handle);
             (handle, result)
         })?;
-        // SAFETY: the function succeeded, so the handle is a new one that
-        // nothing else owns.
-        let handle = unsafe { OwnedHandle::from_raw_handle(handle) };
         Ok(Self {
             pending,
-            output: VirtualDisk { handle },
-            _disk: PhantomData,
+            // SAFETY: the function succeeded, so the handle is a new one that
+            // nothing else owns.
+            disk: unsafe { OwnedHandle::from_raw_handle(handle) },
+            output: |handle| VirtualDisk { handle },
         })
     }
 }
 
-impl<T> Operation<'_, T> {
+impl<T> Operation<T> {
     /// How far the operation is.
     pub fn progress(&self) -> Result<Progress> {
         self.pending.progress()
@@ -108,9 +110,12 @@ impl<T> Operation<'_, T> {
     }
 
     /// Waits for the operation to finish and returns its result.
+    ///
+    /// A [mirror](VirtualDisk::mirror) or a [fork](VirtualDisk::fork) only
+    /// finishes when it's told to: waiting for one before that never returns.
     pub fn wait(mut self) -> Result<T> {
         self.pending.finish()?;
-        Ok(self.output)
+        Ok((self.output)(self.disk))
     }
 
     /// Waits up to `timeout` for the operation to finish. Returns `Ok(true)`
@@ -126,11 +131,18 @@ impl<T> Operation<'_, T> {
     pub fn cancel(&self) -> Result<()> {
         self.pending.cancel()
     }
+
+    /// The event that Windows sets once the operation has finished, for
+    /// functions that wait for several things at once, such as
+    /// `WaitForMultipleObjects`.
+    pub fn event(&self) -> BorrowedHandle<'_> {
+        self.pending.event.as_handle()
+    }
 }
 
 /// An operation the system works on, and the memory that it uses.
 struct Pending {
-    /// The disk the operation works on, which its owner keeps open.
+    /// The disk the operation works on, which the [`Operation`] keeps open.
     disk: HANDLE,
     /// Until the operation has finished, the system can write to it at any
     /// time: only use raw pointers.

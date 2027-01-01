@@ -33,6 +33,7 @@ pub const DISK_INTERFACE: Guid = from_guid(GUID_DEVINTERFACE_DISK);
 
 /// A device interface that arrived or left.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub struct DeviceInterfaceEvent {
     /// `true` when the interface arrived, `false` when it left.
     pub arrived: bool,
@@ -52,7 +53,7 @@ type Callback = dyn Fn(DeviceInterfaceEvent) + Send + Sync;
 /// callbacks to return, so don't drop it from inside its own callback.
 ///
 /// ```no_run
-/// # fn main() -> winerror_rs::Result<()> {
+/// # fn main() -> virtdisk_rs::Result<()> {
 /// use std::sync::mpsc;
 /// use virtdisk_rs::notify::{DeviceNotification, VOLUME_INTERFACE};
 ///
@@ -67,10 +68,12 @@ type Callback = dyn Fn(DeviceInterfaceEvent) + Send + Sync;
 /// # Ok(())
 /// # }
 /// ```
+#[must_use = "dropping the registration removes it"]
 pub struct DeviceNotification {
     handle: HCMNOTIFICATION,
-    // Boxed twice so the context pointer is thin and doesn't move.
-    _callback: Box<Box<Callback>>,
+    /// From `Box::into_raw`, and freed on drop. Boxed twice, because the
+    /// context that Windows passes to the callback is a thin pointer.
+    callback: *mut Box<Callback>,
 }
 
 impl core::fmt::Debug for DeviceNotification {
@@ -93,7 +96,8 @@ impl DeviceNotification {
         class: Guid,
         callback: impl Fn(DeviceInterfaceEvent) + Send + Sync + 'static,
     ) -> Result<Self> {
-        let callback: Box<Box<Callback>> = Box::new(Box::new(callback));
+        let callback: Box<Callback> = Box::new(callback);
+        let callback = Box::into_raw(Box::new(callback));
         let mut filter = CM_NOTIFY_FILTER {
             cbSize: size_of::<CM_NOTIFY_FILTER>() as u32,
             FilterType: CM_NOTIFY_FILTER_TYPE_DEVICEINTERFACE,
@@ -101,31 +105,34 @@ impl DeviceNotification {
         };
         filter.u.DeviceInterface.ClassGuid = guid(class);
         let mut handle: HCMNOTIFICATION = core::ptr::null_mut();
-        let context: *const Box<Callback> = &*callback;
-        // SAFETY: the filter is valid for the call; the context points into
-        // the box, which lives until the registration is removed in drop.
+        // SAFETY: the filter is valid for the call; the context points to the
+        // box, which lives until the registration is removed in drop.
         let result = unsafe {
-            CM_Register_Notification(&filter, context.cast(), Some(trampoline), &mut handle)
+            CM_Register_Notification(&filter, callback.cast(), Some(trampoline), &mut handle)
         };
         if result != CR_SUCCESS {
+            // SAFETY: the box is from `Box::into_raw`, and nothing was
+            // registered that uses it.
+            drop(unsafe { Box::from_raw(callback) });
             // SAFETY: a plain conversion.
             let code = unsafe { CM_MapCrToWin32Err(result, ERROR_GEN_FAILURE) };
-            return Err(Error::from_win32(code).set_detail(format!(
+            return Err(Error::from_win32(code).context(format_args!(
                 "registering for device notifications (CONFIGRET {result})"
             )));
         }
-        Ok(Self {
-            handle,
-            _callback: callback,
-        })
+        Ok(Self { handle, callback })
     }
 }
 
 impl Drop for DeviceNotification {
     fn drop(&mut self) {
-        // SAFETY: the handle came from CM_Register_Notification. This waits
-        // for running callbacks, so the box outlives every use of it.
-        unsafe { CM_Unregister_Notification(self.handle) };
+        // SAFETY: the handle came from CM_Register_Notification, and the box
+        // from `Box::into_raw`. Unregistering waits for running callbacks, so
+        // nothing uses the box after it.
+        unsafe {
+            CM_Unregister_Notification(self.handle);
+            drop(Box::from_raw(self.callback));
+        }
     }
 }
 
@@ -145,12 +152,13 @@ unsafe extern "system" fn trampoline(
     // for interface actions the data holds a class and a NUL-terminated link.
     let (callback, event) = unsafe {
         let callback = &*context.cast::<Box<Callback>>();
-        let interface = &(*data).u.DeviceInterface;
-        let link = core::ptr::addr_of!(interface.SymbolicLink).cast::<u16>();
+        // The link goes on behind the structure, so there can't be a reference
+        // to it.
+        let interface = &raw const (*data).u.DeviceInterface;
         let event = DeviceInterfaceEvent {
             arrived,
-            class: from_guid(interface.ClassGuid),
-            symbolic_link: wide::from_wide_ptr_lossy(link),
+            class: from_guid((*interface).ClassGuid),
+            symbolic_link: wide::from_wide_ptr_lossy((&raw const (*interface).SymbolicLink).cast()),
         };
         (callback, event)
     };

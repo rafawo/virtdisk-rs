@@ -23,11 +23,14 @@ use windows_sys::Win32::Storage::FileSystem::{
 use windows_sys::Win32::System::IO::{DeviceIoControl, GetOverlappedResult, OVERLAPPED};
 use winerror_rs::{Error, HResult, Result, codes};
 use winutils_rs::sync::Event;
+use winutils_rs::wide;
 
-use crate::sys::{wide_device, wide_path};
+use crate::sys::wide_device;
 
 /// Read and write access, the default for disks and volumes.
 pub(crate) const READ_WRITE: u32 = GENERIC_READ | GENERIC_WRITE;
+/// Only read access.
+pub(crate) const READ: u32 = GENERIC_READ;
 
 /// Opens a device such as `\\?\Volume{..}` or `\\.\PhysicalDrive1`, with or
 /// without a trailing backslash.
@@ -37,7 +40,7 @@ pub(crate) fn open_device(
     flags: FILE_FLAGS_AND_ATTRIBUTES,
 ) -> Result<OwnedHandle> {
     open(&wide_device(path)?, access, flags)
-        .map_err(|error| error.set_detail(format!("opening {}", path.display())))
+        .map_err(|error| error.context(format_args!("opening {}", path.display())))
 }
 
 /// Opens an existing file, folder or device at a NUL-terminated path.
@@ -64,8 +67,8 @@ fn open(wide: &[u16], access: u32, flags: FILE_FLAGS_AND_ATTRIBUTES) -> Result<O
 /// Opens an existing file or folder to ask Windows about it.
 pub(crate) fn open_file(path: &Path) -> Result<OwnedHandle> {
     // Folders need the flag, and it doesn't change anything for files.
-    open(&wide_path(path)?, 0, FILE_FLAG_BACKUP_SEMANTICS)
-        .map_err(|error| error.set_detail(format!("opening {}", path.display())))
+    open(&wide::argument(path)?, 0, FILE_FLAG_BACKUP_SEMANTICS)
+        .map_err(|error| error.context(format_args!("opening {}", path.display())))
 }
 
 /// Sends `code` with raw input and output buffers and returns the bytes

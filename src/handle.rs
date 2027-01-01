@@ -26,7 +26,7 @@ use crate::disk::VirtualDisk;
 /// opened and will close:
 ///
 /// ```no_run
-/// # fn main() -> winerror_rs::Result<()> {
+/// # fn main() -> virtdisk_rs::Result<()> {
 /// use std::os::windows::io::AsHandle;
 /// use virtdisk_rs::VirtualDisk;
 ///

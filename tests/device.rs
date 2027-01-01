@@ -11,72 +11,69 @@
 //! run the suite elevated to include them locally.
 #![cfg(windows)]
 
-use std::os::windows::io::AsHandle;
+mod common;
+
+use std::os::windows::io::{AsHandle, AsRawHandle, BorrowedHandle};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
+use common::{Attached, GIB, MIB, MINUTE, Scratch, attach, is_admin, same_file};
 use virtdisk_rs::notify::{DISK_INTERFACE, DeviceNotification};
 use virtdisk_rs::{
-    AttachFlags, CacheMode, DependencyFlags, DependencyQuery, Disk, FormatOptions, Guid, Partition,
-    ResizeFlags, VirtualDisk, Volume, VolumeExtent, all_volumes, backing_virtual_disk,
-    format_volume, storage_dependencies,
+    AttachFlags, CacheMode, DependencyFlags, DependencyQuery, Disk, DiskAttributes, FormatOptions,
+    Guid, Partition, PartitionAttributes, ResizeFlags, SecurityDescriptor, VirtualDisk, Volume,
+    all_volumes, backing_virtual_disk, codes, format_volume, storage_dependencies,
 };
 
-const MIB: u64 = 1024 * 1024;
-const GIB: u64 = 1024 * MIB;
-/// How long volumes get to show up.
-const MINUTE: Duration = Duration::from_secs(60);
-
-/// A temporary folder, removed on drop.
-struct Scratch(PathBuf);
-
-impl Scratch {
-    fn new(name: &str) -> Self {
-        let dir =
-            std::env::temp_dir().join(format!("virtdisk-rs-dev-{name}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        Scratch(dir)
-    }
-
-    fn path(&self, file: &str) -> PathBuf {
-        self.0.join(file)
-    }
+/// A new virtual disk of `size` bytes, which nothing has attached yet.
+fn new_disk(path: &Path, size: u64) -> VirtualDisk {
+    VirtualDisk::create(path).size(size).create().unwrap()
 }
 
-impl Drop for Scratch {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
+/// The file system of a volume, and the volume's label.
+fn file_system(volume: &str) -> (String, String) {
+    use windows_sys::Win32::Storage::FileSystem::GetVolumeInformationW;
+
+    let root = winutils_rs::wide::argument(format!("{volume}\\")).unwrap();
+    let (mut name, mut label) = ([0u16; 64], [0u16; 64]);
+    // SAFETY: the path is NUL-terminated, and each buffer is as long as said.
+    let ok = unsafe {
+        GetVolumeInformationW(
+            root.as_ptr(),
+            label.as_mut_ptr(),
+            label.len() as u32,
+            core::ptr::null_mut(),
+            core::ptr::null_mut(),
+            core::ptr::null_mut(),
+            name.as_mut_ptr(),
+            name.len() as u32,
+        )
+    };
+    assert_ne!(ok, 0, "{volume}: {}", std::io::Error::last_os_error());
+    let [name, label] = [name, label].map(|text| winutils_rs::wide::from_wide_lossy(&text));
+    (name, label)
 }
 
-fn is_elevated() -> bool {
-    winutils_rs::security::Token::current_process()
-        .and_then(|token| token.is_elevated())
-        .unwrap_or(false)
-}
+/// Who can do what with a device, as SDDL.
+fn access_list(device: BorrowedHandle<'_>) -> String {
+    use windows_sys::Win32::Security::{DACL_SECURITY_INFORMATION, GetKernelObjectSecurity};
 
-/// Detaches on drop, so a failed assertion doesn't leave the disk attached.
-struct Attached<'a>(&'a VirtualDisk);
-
-impl Drop for Attached<'_> {
-    fn drop(&mut self) {
-        let _ = self.0.detach();
-    }
-}
-
-fn attach(disk: &VirtualDisk) -> Attached<'_> {
-    disk.attach()
-        .flags(AttachFlags::NO_DRIVE_LETTER)
-        .attach()
-        .expect("attach the disk");
-    Attached(disk)
-}
-
-fn same_file(a: &Path, b: &Path) -> bool {
-    a.file_name().map(|name| name.to_ascii_lowercase())
-        == b.file_name().map(|name| name.to_ascii_lowercase())
+    let mut buffer = vec![0u8; 4096];
+    let mut used = 0;
+    // SAFETY: the handle is open, and the buffer as long as said.
+    let ok = unsafe {
+        GetKernelObjectSecurity(
+            device.as_raw_handle(),
+            DACL_SECURITY_INFORMATION,
+            buffer.as_mut_ptr().cast(),
+            buffer.len() as u32,
+            &mut used,
+        )
+    };
+    assert_ne!(ok, 0, "{}", std::io::Error::last_os_error());
+    let descriptor = SecurityDescriptor::from_bytes(&buffer[..used as usize]).unwrap();
+    descriptor.to_sddl().unwrap()
 }
 
 #[test]
@@ -93,22 +90,23 @@ fn lists_volumes() {
 
 #[test]
 fn a_physical_volume_has_no_backing_file() {
-    let windows = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
-    let backing = backing_virtual_disk(&windows);
+    let windows = std::env::var("SystemRoot").unwrap();
+    let backing = backing_virtual_disk(&windows).unwrap();
     println!("backing file of {windows}: {backing:?}");
-    // Hosted runners may boot from a VHD, so only the call itself must work.
-    backing.unwrap();
+    // Other computers can boot from a virtual disk.
+    if std::env::var_os("CI").is_some() {
+        assert_eq!(backing, None);
+    }
 }
 
 #[test]
 fn formats_and_expands_a_volume() {
-    if !is_elevated() {
-        println!("skipped: needs administrator rights");
+    if !is_admin() {
         return;
     }
     let scratch = Scratch::new("format");
     let path = scratch.path("data.vhdx");
-    let vhd = VirtualDisk::create(&path).size(GIB).create().unwrap();
+    let vhd = new_disk(&path, GIB);
 
     let volume_path = {
         let _attached = attach(&vhd);
@@ -126,6 +124,7 @@ fn formats_and_expands_a_volume() {
             .find(|partition| partition.id == formatted.partition_id)
             .expect("the data partition");
         assert_eq!(data.partition_type, Partition::BASIC_DATA);
+        assert_eq!(data.attributes, PartitionAttributes::NO_DRIVE_LETTER);
         assert!(
             layout
                 .partitions
@@ -154,10 +153,7 @@ fn formats_and_expands_a_volume() {
     let _attached = attach(&vhd);
     let disk = vhd.disk().unwrap();
     assert_eq!(disk.length().unwrap(), 2 * GIB);
-    assert_eq!(
-        disk.wait_for_volume(Duration::from_secs(60)).unwrap(),
-        volume_path
-    );
+    assert_eq!(disk.bring_volume_online(MINUTE).unwrap(), volume_path);
     assert!(disk.expand_volume().unwrap());
     let volume = Volume::open(&volume_path).unwrap();
     let length = volume.length().unwrap();
@@ -172,44 +168,35 @@ fn formats_and_expands_a_volume() {
     drop(volume);
     let formatted = disk.format("NTFS").unwrap();
     assert_ne!(formatted.volume_path, volume_path);
-    assert_eq!(disk.volumes().unwrap(), vec![formatted.volume_path]);
+    // The old one can still show up for a moment.
+    assert!(disk.volumes().unwrap().contains(&formatted.volume_path));
+    assert_eq!(file_system(&formatted.volume_path).0, "NTFS");
 }
 
 #[test]
 fn finds_the_volume_of_each_partition() {
-    if !is_elevated() {
-        println!("skipped: needs administrator rights");
+    if !is_admin() {
         return;
     }
     let scratch = Scratch::new("partitions");
-    let path = scratch.path("disk.vhdx");
-    let vhd = VirtualDisk::create(&path).size(GIB).create().unwrap();
+    let vhd = new_disk(&scratch.path("disk.vhdx"), GIB);
     let _attached = attach(&vhd);
     let disk = vhd.disk().unwrap();
-    disk.set_online().unwrap();
 
     let disk_id = Guid::new().unwrap();
     let empty = disk.initialize_gpt(Some(disk_id)).unwrap();
     assert_eq!(empty.disk_id, disk_id);
     assert!(empty.partitions.is_empty(), "{empty:?}");
-    let first = Partition {
-        name: "first".into(),
-        ..Partition::new(Partition::BASIC_DATA, MIB, 200 * MIB).unwrap()
-    };
+    let mut first = Partition::new(Partition::BASIC_DATA, MIB, 200 * MIB).unwrap();
+    first.name = "first".into();
     let second = Partition::new(Partition::BASIC_DATA, 300 * MIB, 200 * MIB).unwrap();
     let layout = disk
         .set_partitions(&[first.clone(), second.clone()])
         .unwrap();
     println!("layout: {layout:?}");
     assert_eq!(layout.disk_id, disk_id);
-    let numbered: Vec<_> = [&first, &second]
-        .iter()
-        .zip(1..)
-        .map(|(partition, number)| Partition {
-            number,
-            ..(*partition).clone()
-        })
-        .collect();
+    let mut numbered = [first.clone(), second.clone()];
+    (numbered[0].number, numbered[1].number) = (1, 2);
     assert_eq!(layout.partitions, numbered);
 
     for (partition, label) in [(&second, "second"), (&first, "first")] {
@@ -218,26 +205,38 @@ fn finds_the_volume_of_each_partition() {
             disk.volume_on(partition).unwrap(),
             Some(volume_path.clone())
         );
-        let options = FormatOptions {
-            label: label.into(),
-            ..FormatOptions::new("NTFS")
-        };
+        let options = FormatOptions::new("NTFS").label(label).force(true);
         format_volume(&volume_path, &options).unwrap();
-        let volume = Volume::open(&volume_path).unwrap();
-        let extent = VolumeExtent {
-            disk_number: disk.number().unwrap(),
-            offset: partition.offset,
-            length: partition.length,
+        assert_eq!(file_system(&volume_path), ("NTFS".into(), label.into()));
+        let extents = Volume::open(&volume_path).unwrap().extents().unwrap();
+        let [extent] = extents.as_slice() else {
+            panic!("{extents:?}");
         };
-        assert_eq!(volume.extents().unwrap(), [extent]);
+        assert_eq!(extent.disk_number, disk.number().unwrap());
+        assert_eq!(extent.offset, partition.offset);
+        assert_eq!(extent.length, partition.length);
     }
     assert_eq!(disk.volumes().unwrap().len(), 2);
 
-    // Only the last partition grows.
+    // The first one grows into the gap behind it, and only by as much as said.
+    disk.grow_partition(&first, 50 * MIB).unwrap();
+    let layout = disk.gpt_layout().unwrap();
+    assert_eq!(layout.partitions[0].length, 250 * MIB);
+    let first_volume = disk.volume_on(&first).unwrap().unwrap();
+    let size = || {
+        let ntfs = Volume::open(&first_volume).unwrap().ntfs_info().unwrap();
+        ntfs.total_sectors * u64::from(ntfs.bytes_per_sector)
+    };
+    assert!(size() < 200 * MIB);
+    assert!(disk.expand_volume_on(&first).unwrap());
+    assert!(size() > 290 * MIB, "{}", size());
+    assert!(!disk.expand_volume_on(&first).unwrap());
+
+    // Without a partition, it's the last one.
     assert!(disk.expand_volume().unwrap());
     let layout = disk.gpt_layout().unwrap();
     println!("expanded: {layout:?}");
-    assert_eq!(layout.partitions[0].length, 200 * MIB);
+    assert_eq!(layout.partitions[0].length, 299 * MIB);
     assert!(layout.partitions[1].length > 700 * MIB);
     let volume_path = disk.volume_on(&second).unwrap().unwrap();
     let ntfs = Volume::open(&volume_path).unwrap().ntfs_info().unwrap();
@@ -246,14 +245,13 @@ fn finds_the_volume_of_each_partition() {
 
 #[test]
 fn finds_the_file_behind_a_differencing_disk() {
-    if !is_elevated() {
-        println!("skipped: needs administrator rights");
+    if !is_admin() {
         return;
     }
     let scratch = Scratch::new("chain");
     let base = scratch.path("base.vhdx");
     {
-        let vhd = VirtualDisk::create(&base).size(GIB).create().unwrap();
+        let vhd = new_disk(&base, GIB);
         let _attached = attach(&vhd);
         let formatted = vhd.disk().unwrap().format("NTFS").unwrap();
         std::fs::write(format!(r"{}\file.txt", formatted.volume_path), "x").unwrap();
@@ -262,7 +260,7 @@ fn finds_the_file_behind_a_differencing_disk() {
     let vhd = VirtualDisk::create(&child).parent(&base).create().unwrap();
     let _attached = attach(&vhd);
     let disk = vhd.disk().unwrap();
-    let volume = disk.wait_for_volume(MINUTE).unwrap();
+    let volume = disk.bring_volume_online(MINUTE).unwrap();
 
     // With a handle to the volume itself, to its root folder, and to a file.
     for path in ["", r"\", r"\file.txt"] {
@@ -289,19 +287,18 @@ fn finds_the_file_behind_a_differencing_disk() {
     assert!(
         hosted
             .iter()
-            .any(|d| same_file(Path::new(&d.dependent_volume_relative_path), &child))
+            .any(|d| same_file(&d.dependent_volume_relative_path, &child))
     );
 }
 
 #[test]
 fn attaches_one_partition_as_a_volume() {
-    if !is_elevated() {
-        println!("skipped: needs administrator rights");
+    if !is_admin() {
         return;
     }
     let scratch = Scratch::new("partition");
     let path = scratch.path("disk.vhdx");
-    let vhd = VirtualDisk::create(&path).size(GIB).create().unwrap();
+    let vhd = new_disk(&path, GIB);
     let partition = {
         let _attached = attach(&vhd);
         let disk = vhd.disk().unwrap();
@@ -335,16 +332,12 @@ fn attaches_one_partition_as_a_volume() {
 fn takes_a_handle_for_overlapped_io() {
     use std::os::windows::fs::OpenOptionsExt;
 
-    if !is_elevated() {
-        println!("skipped: needs administrator rights");
+    if !is_admin() {
         return;
     }
     const FILE_FLAG_OVERLAPPED: u32 = 0x4000_0000;
     let scratch = Scratch::new("overlapped");
-    let vhd = VirtualDisk::create(scratch.path("disk.vhdx"))
-        .size(GIB)
-        .create()
-        .unwrap();
+    let vhd = new_disk(&scratch.path("disk.vhdx"), GIB);
     let _attached = attach(&vhd);
     let device = std::fs::OpenOptions::new()
         .read(true)
@@ -362,15 +355,11 @@ fn takes_a_handle_for_overlapped_io() {
 
 #[test]
 fn notifies_disk_arrival() {
-    if !is_elevated() {
-        println!("skipped: needs administrator rights");
+    if !is_admin() {
         return;
     }
     let scratch = Scratch::new("notify");
-    let vhd = VirtualDisk::create(scratch.path("disk.vhdx"))
-        .size(GIB)
-        .create()
-        .unwrap();
+    let vhd = new_disk(&scratch.path("disk.vhdx"), GIB);
     let (sender, events) = mpsc::channel();
     let registration = DeviceNotification::device_interfaces(DISK_INTERFACE, move |event| {
         let _ = sender.send(event);
@@ -395,26 +384,499 @@ fn notifies_disk_arrival() {
 
 #[test]
 fn attaches_with_a_cache_mode() {
-    if !is_elevated() {
-        println!("skipped: needs administrator rights");
+    if !is_admin() {
         return;
     }
     let scratch = Scratch::new("cache");
-    let vhd = VirtualDisk::create(scratch.path("disk.vhdx"))
-        .size(GIB)
-        .create()
+    let path = scratch.path("disk.vhdx");
+    let vhd = new_disk(&path, GIB);
+    let options = vhd.attach().flags(AttachFlags::NO_DRIVE_LETTER);
+    options
+        .cache_mode(CacheMode::DISABLE_FLUSHING)
+        .attach()
         .unwrap();
-    // These use IOCTLs Windows doesn't document, so the results are only
-    // reported.
-    let attached =
-        vhd.attach_with_cache_mode(AttachFlags::NO_DRIVE_LETTER, CacheMode::DISABLE_FLUSHING);
-    println!("attach with a cache mode: {attached:?}");
-    if attached.is_ok() {
+    let volume = {
         let _attached = Attached(&vhd);
-        println!("physical path: {:?}", vhd.physical_path());
-        println!(
-            "set cache mode: {:?}",
-            vhd.set_cache_mode(CacheMode::CACHE_METADATA)
-        );
+        let formatted = vhd.disk().unwrap().format("NTFS").unwrap();
+        std::fs::write(format!(r"{}\file.txt", formatted.volume_path), "x").unwrap();
+        vhd.set_cache_mode(CacheMode::CACHE_METADATA).unwrap();
+        formatted.volume_path
+    };
+    let _attached = attach(&vhd);
+    let disk = vhd.disk().unwrap();
+    assert_eq!(disk.bring_volume_online(MINUTE).unwrap(), volume);
+    let file = format!(r"{volume}\file.txt");
+    assert_eq!(std::fs::read_to_string(file).unwrap(), "x");
+}
+
+/// What `AttachOptions` has besides the flags works in both ways to attach.
+#[test]
+fn attaches_with_security_and_a_range() {
+    if !is_admin() {
+        return;
     }
+    let scratch = Scratch::new("security");
+    let vhd = new_disk(&scratch.path("disk.vhdx"), GIB);
+    {
+        let _attached = attach(&vhd);
+        vhd.disk().unwrap().format("NTFS").unwrap();
+    }
+    // Nobody has the last one.
+    let sddl = "O:BAG:BAD:P(A;;GA;;;BA)(A;;GA;;;SY)(A;;GR;;;S-1-5-21-1-2-3-4)";
+    let security = SecurityDescriptor::from_sddl(sddl).unwrap();
+    for cache_mode in [None, Some(CacheMode::CACHE_METADATA)] {
+        println!("cache mode: {cache_mode:?}");
+        let attach = |range: bool, secure: bool| {
+            let mut options = vhd.attach().flags(AttachFlags::NO_DRIVE_LETTER);
+            if let Some(cache_mode) = cache_mode {
+                options = options.cache_mode(cache_mode);
+            }
+            if range {
+                let flags = AttachFlags::NO_DRIVE_LETTER | AttachFlags::NON_PNP;
+                options = options.flags(flags).restricted_range(8 * MIB..40 * MIB);
+            }
+            if secure {
+                options = options.security_descriptor(&security);
+            }
+            options.attach().unwrap();
+            Attached(&vhd)
+        };
+        for secure in [false, true] {
+            let _attached = attach(false, secure);
+            let disk = vhd.disk().unwrap();
+            assert_eq!(disk.length().unwrap(), GIB);
+            let volume = disk.bring_volume_online(MINUTE).unwrap();
+            // A new volume has Windows' own list for a moment.
+            let has_ours = || {
+                let volume = Volume::open_read_only(&volume).unwrap();
+                let list = access_list(volume.as_handle());
+                println!("access list: {list}");
+                list.contains("S-1-5-21-1-2-3-4")
+            };
+            assert!(eventually(|| has_ours() == secure));
+        }
+        let _attached = attach(true, false);
+        assert_eq!(vhd.disk().unwrap().length().unwrap(), 32 * MIB);
+    }
+}
+
+#[test]
+fn takes_a_disk_offline() {
+    if !is_admin() {
+        return;
+    }
+    let scratch = Scratch::new("offline");
+    let vhd = new_disk(&scratch.path("disk.vhdx"), GIB);
+    let _attached = attach(&vhd);
+    let disk = vhd.disk().unwrap();
+    let formatted = disk.format("NTFS").unwrap();
+    assert_eq!(disk.attributes().unwrap(), DiskAttributes::empty());
+
+    disk.set_attributes(DiskAttributes::OFFLINE).unwrap();
+    assert_eq!(disk.attributes().unwrap(), DiskAttributes::OFFLINE);
+    // Waiting for a volume doesn't change the disk.
+    let error = disk.wait_for_volume(Duration::from_secs(8)).unwrap_err();
+    println!("{error}");
+    assert_eq!(error.code(), codes::ERROR_TIMEOUT);
+    assert!(error.detail().unwrap().contains("offline"), "{error:?}");
+    assert_eq!(disk.attributes().unwrap(), DiskAttributes::OFFLINE);
+    assert_eq!(
+        disk.bring_volume_online(MINUTE).unwrap(),
+        formatted.volume_path
+    );
+    assert_eq!(disk.attributes().unwrap(), DiskAttributes::empty());
+
+    // A read-only disk has its volumes, but refuses a new layout.
+    disk.set_attributes(DiskAttributes::READ_ONLY).unwrap();
+    assert_eq!(disk.attributes().unwrap(), DiskAttributes::READ_ONLY);
+    let partitions = disk.gpt_layout().unwrap().partitions;
+    let error = disk.set_partitions(&partitions).unwrap_err();
+    assert_eq!(error.code(), codes::ERROR_WRITE_PROTECT, "{error:?}");
+
+    // To format a disk, it can be in any state.
+    let both = DiskAttributes::OFFLINE | DiskAttributes::READ_ONLY;
+    disk.set_attributes(both).unwrap();
+    let formatted = disk.format("NTFS").unwrap();
+    assert_eq!(disk.attributes().unwrap(), DiskAttributes::empty());
+    std::fs::write(format!(r"{}\file.txt", formatted.volume_path), "x").unwrap();
+}
+
+/// They have the same IDs, but the volume of the second one gets another path.
+#[test]
+fn attaches_two_copies_of_a_disk() {
+    if !is_admin() {
+        return;
+    }
+    let scratch = Scratch::new("copies");
+    let [path, copy] = ["disk.vhdx", "copy.vhdx"].map(|name| scratch.path(name));
+    let vhd = new_disk(&path, GIB);
+    let formatted = {
+        let _attached = attach(&vhd);
+        let formatted = vhd.disk().unwrap().format("NTFS").unwrap();
+        std::fs::write(format!(r"{}\file.txt", formatted.volume_path), "x").unwrap();
+        formatted
+    };
+    drop(vhd);
+    std::fs::copy(&path, &copy).unwrap();
+    let [vhd, copy] = [path, copy].map(|path| VirtualDisk::open(path).open().unwrap());
+    let _attached = attach(&vhd);
+    let volume = vhd.disk().unwrap().bring_volume_online(MINUTE).unwrap();
+    assert_eq!(volume, formatted.volume_path);
+
+    let _attached = attach(&copy);
+    let disk = copy.disk().unwrap();
+    let volume = disk.bring_volume_online(MINUTE).unwrap();
+    assert_ne!(volume, formatted.volume_path);
+    let file = format!(r"{volume}\file.txt");
+    assert_eq!(std::fs::read_to_string(file).unwrap(), "x");
+    for vhd in [&vhd, &copy] {
+        let disk = vhd.disk().unwrap();
+        assert_eq!(disk.attributes().unwrap(), DiskAttributes::empty());
+        assert_eq!(disk.gpt_layout().unwrap().disk_id, formatted.disk_id);
+    }
+}
+
+#[test]
+fn attaches_read_only() {
+    if !is_admin() {
+        return;
+    }
+    let scratch = Scratch::new("read-only");
+    let path = scratch.path("disk.vhdx");
+    let vhd = new_disk(&path, GIB);
+    let formatted = {
+        let _attached = attach(&vhd);
+        let formatted = vhd.disk().unwrap().format("NTFS").unwrap();
+        std::fs::write(format!(r"{}\file.txt", formatted.volume_path), "x").unwrap();
+        formatted
+    };
+    drop(vhd);
+    let vhd = VirtualDisk::open(&path).read_only(true).open().unwrap();
+    let flags = AttachFlags::READ_ONLY | AttachFlags::NO_DRIVE_LETTER;
+    vhd.attach().flags(flags).attach().unwrap();
+    let _attached = Attached(&vhd);
+    let disk = Disk::open_read_only(vhd.physical_path().unwrap()).unwrap();
+    println!("attributes: {:?}", disk.attributes());
+    let volume = disk.wait_for_volume(MINUTE).unwrap();
+    assert_eq!(volume, formatted.volume_path);
+    println!("open to write: {:?}", vhd.disk());
+    println!("open the volume to write: {:?}", Volume::open(&volume));
+    println!("online: {:?}", disk.bring_volume_online(MINUTE));
+    let file = format!(r"{volume}\file.txt");
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "x");
+    let error = std::fs::write(&file, "y").unwrap_err();
+    println!("writing a file: {error}");
+    assert_eq!(disk.gpt_layout().unwrap().disk_id, formatted.disk_id);
+    let ntfs = Volume::open_read_only(&volume).unwrap().ntfs_info();
+    assert!(ntfs.unwrap().total_clusters > 0);
+}
+
+#[test]
+fn formats_with_every_file_system() {
+    if !is_admin() {
+        return;
+    }
+    let scratch = Scratch::new("file-systems");
+    for (name, size, cluster_size) in [
+        ("NTFS", GIB, 65536),
+        ("ReFS", 10 * GIB, 65536),
+        ("FAT32", GIB, 8192),
+        ("exFAT", GIB, 32768),
+    ] {
+        let vhd = new_disk(&scratch.path(&format!("{name}.vhdx")), size);
+        let _attached = attach(&vhd);
+        let disk = vhd.disk().unwrap();
+        let options = FormatOptions::new(name)
+            .label("DATA")
+            .cluster_size(cluster_size);
+        let volume = disk.format_with(&options).unwrap().volume_path;
+        assert_eq!(file_system(&volume), (name.into(), "DATA".into()));
+        let file = format!(r"{volume}\file.txt");
+        std::fs::write(&file, "x").unwrap();
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "x");
+        let ntfs = Volume::open(&volume).unwrap().ntfs_info();
+        println!("{name}: {ntfs:?}");
+        assert_eq!(ntfs.is_ok(), name == "NTFS");
+    }
+}
+
+/// Whether `done` is true within a few seconds.
+fn eventually(mut done: impl FnMut() -> bool) -> bool {
+    let start = Instant::now();
+    while !done() {
+        if start.elapsed() > Duration::from_secs(10) {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    println!("after {:?}", start.elapsed());
+    true
+}
+
+/// A new volume, which isn't formatted yet, and offline if automount is off.
+fn unformatted_volume(disk: &Disk, length: u64) -> String {
+    disk.initialize_gpt(None).unwrap();
+    let partition = Partition::new(Partition::BASIC_DATA, MIB, length).unwrap();
+    disk.set_partitions(std::slice::from_ref(&partition))
+        .unwrap();
+    disk.wait_for_volume_on(&partition, MINUTE).unwrap()
+}
+
+/// Windows formats a volume without a label that doesn't fit, and doesn't say
+/// so.
+#[test]
+fn labels_of_a_volume() {
+    if !is_admin() {
+        return;
+    }
+    let scratch = Scratch::new("labels");
+    let vhd = new_disk(&scratch.path("disk.vhdx"), 10 * GIB);
+    let _attached = attach(&vhd);
+    let volume = unformatted_volume(&vhd.disk().unwrap(), 9 * GIB);
+    let file = format!(r"{volume}\file.txt");
+    let long = r#""*+,./:;<=>?[\]|äé中😀 up to 32ß€"#;
+    for (name, label, refused) in [
+        ("NTFS", long, ["\u{1f}"; 2]),
+        ("ReFS", long, ["\t"; 2]),
+        ("exFAT", " äß€ 中中😀-~", ["a:b", "|"]),
+        ("FAT32", " A!B#C$D_1~", ["a.b", "ä"]),
+    ] {
+        let format = |label: &str| {
+            let options = FormatOptions::new(name).label(label).force(true);
+            format_volume(&volume, &options)
+        };
+        format(label).unwrap();
+        assert_eq!(file_system(&volume), (name.into(), label.into()));
+        std::fs::write(&file, "x").unwrap();
+        for label in [&format!("{label}x"), refused[0], refused[1]] {
+            let error = format(label).unwrap_err();
+            println!("{error}");
+            assert_eq!(error.code(), codes::ERROR_INVALID_PARAMETER);
+            assert!(error.detail().unwrap().contains("label"), "{error:?}");
+        }
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "x");
+    }
+}
+
+#[test]
+fn says_why_a_format_fails() {
+    if !is_admin() {
+        return;
+    }
+    let scratch = Scratch::new("format-errors");
+    let vhd = new_disk(&scratch.path("disk.vhdx"), GIB);
+    let _attached = attach(&vhd);
+    let disk = vhd.disk().unwrap();
+    let volume = unformatted_volume(&disk, 20 * MIB);
+    let fat = || FormatOptions::new("FAT32").force(true);
+    let ntfs = || FormatOptions::new("NTFS").force(true);
+    for (options, code, reason) in [
+        (fat(), codes::ERROR_INVALID_PARAMETER, "small"),
+        (
+            ntfs().cluster_size(3000),
+            codes::ERROR_INVALID_PARAMETER,
+            "cluster size",
+        ),
+        (
+            FormatOptions::new("XYZ").force(true),
+            codes::ERROR_INVALID_PARAMETER,
+            "file system",
+        ),
+    ] {
+        let error = format_volume(&volume, &options).unwrap_err();
+        println!("{options:?}: {error:?}");
+        assert_eq!(error.code(), code, "{error:?}");
+        assert!(error.detail().unwrap().contains(reason), "{error:?}");
+    }
+    let missing = r"\\?\Volume{00000000-0000-0000-0000-000000000001}";
+    let error = format_volume(missing, &ntfs().attempts(1)).unwrap_err();
+    println!("a volume that doesn't exist: {error:?}");
+    assert_eq!(error.code(), codes::ERROR_FILE_NOT_FOUND, "{error:?}");
+
+    // A file that is open keeps the volume from being formatted.
+    format_volume(&volume, &ntfs()).unwrap();
+    let file = format!(r"{volume}\file.txt");
+    let open = std::fs::File::create(&file).unwrap();
+    let error = format_volume(&volume, &FormatOptions::new("NTFS").attempts(1)).unwrap_err();
+    println!("a volume in use: {error:?}");
+    assert_eq!(error.code(), codes::ERROR_SHARING_VIOLATION, "{error:?}");
+    assert!(Path::new(&file).exists());
+    format_volume(&volume, &ntfs()).unwrap();
+    assert!(!Path::new(&file).exists());
+    drop(open);
+}
+
+/// With sectors of 4096 bytes, NTFS has clusters of one sector.
+#[test]
+fn expands_a_volume_with_large_sectors() {
+    if !is_admin() {
+        return;
+    }
+    let scratch = Scratch::new("sectors");
+    let options = VirtualDisk::create(scratch.path("disk.vhdx")).size(GIB);
+    let vhd = options.sector_size(4096).create().unwrap();
+    assert_eq!(vhd.size().unwrap().sector_size, 4096);
+    let volume = {
+        let _attached = attach(&vhd);
+        let disk = vhd.disk().unwrap();
+        let volume = disk.format("NTFS").unwrap().volume_path;
+        let ntfs = Volume::open(&volume).unwrap().ntfs_info().unwrap();
+        println!("{ntfs:?}");
+        assert_eq!(
+            (ntfs.bytes_per_sector, ntfs.bytes_per_cluster),
+            (4096, 4096)
+        );
+        assert!(!disk.expand_volume().unwrap());
+        volume
+    };
+    vhd.resize(2 * GIB, ResizeFlags::empty()).unwrap();
+    let _attached = attach(&vhd);
+    let disk = vhd.disk().unwrap();
+    assert!(disk.expand_volume().unwrap());
+    let ntfs = Volume::open(&volume).unwrap().ntfs_info().unwrap();
+    assert!(ntfs.total_sectors * 4096 > 3 * GIB / 2);
+    assert!(!disk.expand_volume().unwrap());
+}
+
+/// An attached disk can grow while its files are in use.
+#[test]
+fn expands_an_attached_disk() {
+    if !is_admin() {
+        return;
+    }
+    let scratch = Scratch::new("online");
+    let vhd = new_disk(&scratch.path("disk.vhdx"), GIB);
+    let _attached = attach(&vhd);
+    let disk = vhd.disk().unwrap();
+    let volume = disk.format("NTFS").unwrap().volume_path;
+    let _open = std::fs::File::create(format!(r"{volume}\file.txt")).unwrap();
+    vhd.resize(2 * GIB, ResizeFlags::empty()).unwrap();
+    assert_eq!(vhd.size().unwrap().virtual_size, 2 * GIB);
+    assert!(disk.expand_volume().unwrap());
+    assert_eq!(disk.length().unwrap(), 2 * GIB);
+    assert!(Volume::open(&volume).unwrap().length().unwrap() > 3 * GIB / 2);
+}
+
+/// Only NTFS grows, and for the others nothing changes.
+#[test]
+fn expanding_another_file_system_changes_nothing() {
+    if !is_admin() {
+        return;
+    }
+    let scratch = Scratch::new("expand-fat");
+    let vhd = new_disk(&scratch.path("disk.vhdx"), GIB);
+    let before = {
+        let _attached = attach(&vhd);
+        let disk = vhd.disk().unwrap();
+        disk.format("FAT32").unwrap();
+        disk.gpt_layout().unwrap().partitions
+    };
+    vhd.resize(2 * GIB, ResizeFlags::empty()).unwrap();
+    let _attached = attach(&vhd);
+    let disk = vhd.disk().unwrap();
+    let error = disk.expand_volume().unwrap_err();
+    println!("{error:?}");
+    assert_eq!(disk.gpt_layout().unwrap().partitions, before);
+    // The partition itself can.
+    let data = before.last().unwrap();
+    disk.grow_partition(data, 512 * MIB).unwrap();
+    let after = disk.gpt_layout().unwrap().partitions;
+    assert_eq!(after.last().unwrap().length, data.length + 512 * MIB);
+}
+
+#[test]
+fn a_disk_that_is_too_small_keeps_its_partitions() {
+    if !is_admin() {
+        return;
+    }
+    let scratch = Scratch::new("small");
+    let vhd = new_disk(&scratch.path("disk.vhdx"), 100 * MIB);
+    let _attached = attach(&vhd);
+    let disk = vhd.disk().unwrap();
+    unformatted_volume(&disk, 50 * MIB);
+    let before = disk.gpt_layout().unwrap();
+    let error = disk.format("NTFS").unwrap_err();
+    assert_eq!(error.code(), codes::E_INVALIDARG, "{error:?}");
+    assert_eq!(disk.gpt_layout().unwrap(), before);
+}
+
+#[test]
+fn takes_a_volume_offline() {
+    if !is_admin() {
+        return;
+    }
+    let scratch = Scratch::new("volume-offline");
+    let vhd = new_disk(&scratch.path("disk.vhdx"), GIB);
+    let _attached = attach(&vhd);
+    let path = vhd.disk().unwrap().format("NTFS").unwrap().volume_path;
+    let file = format!(r"{path}\file.txt");
+    std::fs::write(&file, "x").unwrap();
+    let online = || Volume::open(&path).unwrap().is_online().unwrap();
+    assert!(online());
+    Volume::open(&path).unwrap().set_offline().unwrap();
+    assert!(!online());
+    // It's still mounted.
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "x");
+    Volume::open(&path).unwrap().set_online().unwrap();
+    assert!(online());
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "x");
+}
+
+/// A file on a share is found too.
+#[test]
+fn finds_the_file_on_a_share() {
+    if !is_admin() {
+        return;
+    }
+    let scratch = Scratch::new("share");
+    let local = scratch.path("disk.vhdx").canonicalize();
+    drop(new_disk(&scratch.path("disk.vhdx"), GIB));
+    let local = local.or_else(|_| scratch.path("disk.vhdx").canonicalize());
+    let local = local.unwrap().to_string_lossy().replace(r"\\?\", "");
+    let share = PathBuf::from(format!(r"\\localhost\{}", local.replacen(':', "$", 1)));
+    println!("opening {}", share.display());
+    let vhd = VirtualDisk::open(&share).open().unwrap();
+    let _attached = attach(&vhd);
+    let volume = vhd.disk().unwrap().format("NTFS").unwrap().volume_path;
+    let folder = std::fs::File::open(format!("{volume}\\")).ok();
+    println!("folder: {folder:?}");
+    let volume_handle = Volume::open(&volume).unwrap();
+    let dependencies =
+        storage_dependencies(volume_handle.as_handle(), DependencyQuery::HOST_VOLUMES);
+    println!("dependencies: {dependencies:?}");
+    let backing = backing_virtual_disk(&volume).unwrap().unwrap();
+    println!("backing file: {}", backing.display());
+    assert!(backing.exists());
+    assert!(same_file(&backing, &share));
+}
+
+/// The files of an ISO image are on a volume of their own.
+#[test]
+fn finds_the_volume_of_an_iso_image() {
+    if !is_admin() {
+        return;
+    }
+    let scratch = Scratch::new("iso-volume");
+    let path = scratch.path("disc.iso");
+    std::fs::write(&path, common::iso_image("FILE.TXT", b"hello")).unwrap();
+    let disc = VirtualDisk::open(&path).read_only(true).open().unwrap();
+    let flags = AttachFlags::READ_ONLY | AttachFlags::NO_DRIVE_LETTER;
+    disc.attach().flags(flags).attach().unwrap();
+    let _attached = Attached(&disc);
+    println!("to write: {:?}", disc.disk());
+    let disk = Disk::open_read_only(disc.physical_path().unwrap()).unwrap();
+    // It isn't a hard disk, and has the number of a CD drive.
+    assert_eq!(disk.number().unwrap_err().code(), codes::E_INVALIDARG);
+    println!("attributes: {:?}", disk.attributes());
+    println!("length: {:?}", disk.length());
+    let volume = disk.wait_for_volume(MINUTE).unwrap();
+    println!("volume: {volume}");
+    assert_eq!(disk.volumes().unwrap(), std::slice::from_ref(&volume));
+    println!("online: {:?}", disk.bring_volume_online(MINUTE));
+    assert_eq!(file_system(&volume), ("CDFS".into(), "TEST".into()));
+    let file = std::fs::read(format!(r"{volume}\FILE.TXT")).unwrap();
+    assert_eq!(file, b"hello");
+    let backing = backing_virtual_disk(format!(r"{volume}\FILE.TXT"));
+    println!("backing file: {backing:?}");
+    println!("format: {:?}", disk.format("NTFS"));
 }
