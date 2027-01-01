@@ -10,7 +10,7 @@
 
 use std::path::Path;
 
-use windows_sys::Win32::Foundation::{ERROR_INSUFFICIENT_BUFFER, WIN32_ERROR};
+use windows_sys::Win32::Foundation::{ERROR_INSUFFICIENT_BUFFER, ERROR_MORE_DATA, WIN32_ERROR};
 use windows_sys::Win32::Storage::Vhd as sys;
 use windows_sys::core::GUID;
 use winerror_rs::{Error, Result, codes};
@@ -28,9 +28,10 @@ pub(crate) fn check(code: WIN32_ERROR) -> Result<()> {
     }
 }
 
-/// Whether a return is `ERROR_INSUFFICIENT_BUFFER`.
+/// Whether a return says that a buffer was too small. The documentation only
+/// has `ERROR_INSUFFICIENT_BUFFER`.
 pub(crate) fn too_small(code: WIN32_ERROR) -> bool {
-    code == ERROR_INSUFFICIENT_BUFFER
+    matches!(code, ERROR_INSUFFICIENT_BUFFER | ERROR_MORE_DATA)
 }
 
 /// Encodes a path for a `PCWSTR` argument.
@@ -41,6 +42,17 @@ pub(crate) fn wide_path(path: &Path) -> Result<Vec<u16>> {
             codes::E_INVALIDARG,
             format!("the path {} contains a NUL character", path.display()),
         ));
+    }
+    Ok(wide)
+}
+
+/// Encodes the path of a volume or another device. A trailing backslash is
+/// dropped, since with it the path names the root folder instead of the
+/// device.
+pub(crate) fn wide_device(path: &Path) -> Result<Vec<u16>> {
+    let mut wide = wide_path(path)?;
+    if wide.ends_with(&[u16::from(b'\\'), 0]) {
+        wide.remove(wide.len() - 2);
     }
     Ok(wide)
 }
@@ -95,9 +107,10 @@ pub(crate) fn aligned_buffer(bytes: usize) -> Vec<u64> {
     vec![0u64; bytes.div_ceil(8).max(1)]
 }
 
-/// Splits a buffer of NUL-separated UTF-16 strings, dropping empty ones.
+/// The strings of a list where each ends with a NUL, up to the empty string
+/// that ends the list.
 pub(crate) fn split_wide(units: &[u16]) -> impl Iterator<Item = &[u16]> {
     units
         .split(|&unit| unit == 0)
-        .filter(|part| !part.is_empty())
+        .take_while(|part| !part.is_empty())
 }

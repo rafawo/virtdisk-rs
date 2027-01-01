@@ -9,32 +9,39 @@
 //! `DeviceIoControl` and `CreateFileW` helpers shared by the disk and volume
 //! types.
 
-use std::os::windows::io::{FromRawHandle, OwnedHandle};
-
 use core::ffi::c_void;
+use std::os::windows::io::{AsHandle, AsRawHandle, FromRawHandle, OwnedHandle};
+use std::path::Path;
 
-use windows_sys::Win32::Foundation::{GENERIC_READ, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE};
-use windows_sys::Win32::Storage::FileSystem::{
-    CreateFileW, FILE_FLAGS_AND_ATTRIBUTES, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+use windows_sys::Win32::Foundation::{
+    ERROR_IO_PENDING, GENERIC_READ, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE,
 };
-use windows_sys::Win32::System::IO::DeviceIoControl;
-use winerror_rs::{Error, Result};
+use windows_sys::Win32::Storage::FileSystem::{
+    CreateFileW, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAGS_AND_ATTRIBUTES, FILE_SHARE_READ,
+    FILE_SHARE_WRITE, OPEN_EXISTING,
+};
+use windows_sys::Win32::System::IO::{DeviceIoControl, GetOverlappedResult, OVERLAPPED};
+use winerror_rs::{Error, HResult, Result, codes};
+use winutils_rs::sync::Event;
 
-use crate::sys::wide_str;
+use crate::sys::{wide_device, wide_path};
 
 /// Read and write access, the default for disks and volumes.
 pub(crate) const READ_WRITE: u32 = GENERIC_READ | GENERIC_WRITE;
 
-/// Opens a device such as `\\?\Volume{..}` or `\\.\PhysicalDrive1`. A trailing
-/// backslash is dropped, since with it the path names the root directory
-/// instead of the device.
+/// Opens a device such as `\\?\Volume{..}` or `\\.\PhysicalDrive1`, with or
+/// without a trailing backslash.
 pub(crate) fn open_device(
-    path: &str,
+    path: &Path,
     access: u32,
     flags: FILE_FLAGS_AND_ATTRIBUTES,
 ) -> Result<OwnedHandle> {
-    let device = path.strip_suffix('\\').unwrap_or(path);
-    let wide = wide_str(device)?;
+    open(&wide_device(path)?, access, flags)
+        .map_err(|error| error.set_detail(format!("opening {}", path.display())))
+}
+
+/// Opens an existing file, folder or device at a NUL-terminated path.
+fn open(wide: &[u16], access: u32, flags: FILE_FLAGS_AND_ATTRIBUTES) -> Result<OwnedHandle> {
     // SAFETY: the path is NUL-terminated and lives across the call.
     let handle = unsafe {
         CreateFileW(
@@ -48,10 +55,17 @@ pub(crate) fn open_device(
         )
     };
     if handle == INVALID_HANDLE_VALUE {
-        return Err(Error::from_last_error().set_detail(format!("opening {device}")));
+        return Err(Error::from_last_error());
     }
     // SAFETY: CreateFileW returned a new handle that nothing else owns.
     Ok(unsafe { OwnedHandle::from_raw_handle(handle) })
+}
+
+/// Opens an existing file or folder to ask Windows about it.
+pub(crate) fn open_file(path: &Path) -> Result<OwnedHandle> {
+    // Folders need the flag, and it doesn't change anything for files.
+    open(&wide_path(path)?, 0, FILE_FLAG_BACKUP_SEMANTICS)
+        .map_err(|error| error.set_detail(format!("opening {}", path.display())))
 }
 
 /// Sends `code` with raw input and output buffers and returns the bytes
@@ -67,25 +81,44 @@ pub(crate) unsafe fn raw(
     input: (*const c_void, usize),
     output: (*mut c_void, usize),
 ) -> Result<u32> {
+    let length = |bytes: usize| {
+        u32::try_from(bytes)
+            .map_err(|_| Error::with_detail(codes::E_INVALIDARG, "the buffer is too long"))
+    };
+    let (input_length, output_length) = (length(input.1)?, length(output.1)?);
+    // The handle may have been opened for overlapped I/O, and then the call
+    // can return before the device is done with the buffers.
+    let event = Event::new(true, false)?;
+    let mut overlapped = OVERLAPPED {
+        hEvent: event.as_handle().as_raw_handle(),
+        ..Default::default()
+    };
+    let overlapped = &raw mut overlapped;
     let mut returned = 0u32;
     // SAFETY: the caller promised the buffers are valid and match the IOCTL.
-    let ok = unsafe {
-        DeviceIoControl(
+    // They and the OVERLAPPED live until the wait below is over.
+    unsafe {
+        let ok = DeviceIoControl(
             handle,
             code,
             input.0,
-            input.1 as u32,
+            input_length,
             output.0,
-            output.1 as u32,
-            &mut returned,
+            output_length,
             core::ptr::null_mut(),
-        )
-    };
-    if ok == 0 {
-        Err(Error::from_last_error())
-    } else {
-        Ok(returned)
+            overlapped,
+        );
+        if ok == 0 {
+            let error = Error::from_last_error();
+            if error.code() != HResult::from_win32(ERROR_IO_PENDING) {
+                return Err(error);
+            }
+        }
+        if GetOverlappedResult(handle, overlapped, &mut returned, 1) == 0 {
+            return Err(Error::from_last_error());
+        }
     }
+    Ok(returned)
 }
 
 /// No buffer.

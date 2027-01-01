@@ -8,6 +8,7 @@
 
 //! Information, metadata, storage dependencies and VHD set snapshots.
 
+use core::mem::offset_of;
 use std::os::windows::io::{AsRawHandle, BorrowedHandle};
 use std::path::{Path, PathBuf};
 
@@ -26,28 +27,25 @@ use crate::types::{
     StorageType,
 };
 
-/// A `GET_VIRTUAL_DISK_INFO` the API filled, with the bytes it used.
-struct Info {
-    buffer: Vec<u64>,
-    used: usize,
-}
+/// A buffer with a `GET_VIRTUAL_DISK_INFO` that the API filled, and zeros after
+/// it.
+struct Info(Vec<u64>);
 
 impl Info {
     fn get(&self) -> &sys::GET_VIRTUAL_DISK_INFO {
         // SAFETY: the buffer is 8-byte aligned and at least the size of the
         // structure, and the API filled it.
-        unsafe { &*self.buffer.as_ptr().cast() }
+        unsafe { &*self.0.as_ptr().cast() }
     }
 
-    /// The UTF-16 units from a variable-sized field at `field` to the end of
-    /// what the API used.
-    fn tail(&self, field: *const u16) -> &[u16] {
-        let start = field as usize - self.buffer.as_ptr() as usize;
-        let end = self.used.min(self.buffer.len() * 8);
-        let len = end.saturating_sub(start) / 2;
-        // SAFETY: `field` points into the buffer, and `len` units from it stay
-        // inside both the buffer and the part the API filled.
-        unsafe { core::slice::from_raw_parts(field, len) }
+    /// The UTF-16 units from the byte `offset`, where a field of variable size
+    /// starts, to the end of the buffer. The size that the API reports can't
+    /// say where the field ends: it leaves out most of a change tracking ID.
+    fn tail(&self, offset: usize) -> &[u16] {
+        // SAFETY: every bit pattern is a `u16`, and the slice is exactly the
+        // buffer.
+        let text = unsafe { core::slice::from_raw_parts(self.0.as_ptr().cast(), self.0.len() * 4) };
+        &text[offset / 2..]
     }
 }
 
@@ -58,7 +56,9 @@ fn flag(value: windows_sys::core::BOOL) -> bool {
 
 impl VirtualDisk {
     fn info(&self, version: sys::GET_VIRTUAL_DISK_INFO_VERSION) -> Result<Info> {
-        let mut bytes = core::mem::size_of::<sys::GET_VIRTUAL_DISK_INFO>();
+        // More than any change tracking ID needs: the API cuts one that
+        // doesn't fit instead of failing. Paths that don't fit are an error.
+        let mut bytes = 4096;
         loop {
             let mut buffer = aligned_buffer(bytes);
             // SAFETY: the buffer is aligned and large enough for the header.
@@ -66,14 +66,13 @@ impl VirtualDisk {
                 (*buffer.as_mut_ptr().cast::<sys::GET_VIRTUAL_DISK_INFO>()).Version = version
             };
             let mut size = (buffer.len() * 8) as u32;
-            let mut used = 0u32;
             // SAFETY: the buffer is writable for `size` bytes.
             let code = unsafe {
                 sys::GetVirtualDiskInformation(
                     self.raw(),
                     &mut size,
                     buffer.as_mut_ptr().cast(),
-                    &mut used,
+                    core::ptr::null_mut(),
                 )
             };
             if too_small(code) && size as usize > buffer.len() * 8 {
@@ -81,10 +80,7 @@ impl VirtualDisk {
                 continue;
             }
             check(code)?;
-            return Ok(Info {
-                buffer,
-                used: used as usize,
-            });
+            return Ok(Info(buffer));
         }
     }
 
@@ -113,7 +109,10 @@ impl VirtualDisk {
         let info = self.info(sys::GET_VIRTUAL_DISK_INFO_PARENT_LOCATION)?;
         // SAFETY: as in `size`.
         let location = unsafe { &info.get().Anonymous.ParentLocation };
-        let paths = info.tail(location.ParentLocationBuffer.as_ptr());
+        let paths = info.tail(offset_of!(
+            sys::GET_VIRTUAL_DISK_INFO,
+            Anonymous.ParentLocation.ParentLocationBuffer
+        ));
         Ok(ParentLocation {
             resolved: flag(location.ParentResolved),
             paths: split_wide(paths)
@@ -214,7 +213,10 @@ impl VirtualDisk {
         let info = self.info(sys::GET_VIRTUAL_DISK_INFO_CHANGE_TRACKING_STATE)?;
         // SAFETY: as in `size`.
         let state = unsafe { &info.get().Anonymous.ChangeTrackingState };
-        let id = info.tail(state.MostRecentId.as_ptr());
+        let id = info.tail(offset_of!(
+            sys::GET_VIRTUAL_DISK_INFO,
+            Anonymous.ChangeTrackingState.MostRecentId
+        ));
         Ok(ChangeTracking {
             enabled: flag(state.Enabled),
             newer_changes: flag(state.NewerChanges),
@@ -237,7 +239,7 @@ impl VirtualDisk {
         check(unsafe { sys::SetVirtualDiskInformation(self.raw(), &info) })
     }
 
-    /// Points a differencing disk at a new parent path.
+    /// Points a differencing disk at a new path of its parent.
     pub fn set_parent_path(&self, parent: impl AsRef<Path>) -> Result<()> {
         let parent = wide_path(parent.as_ref())?;
         self.set(sys::SET_VIRTUAL_DISK_INFO_PARENT_PATH, |info| {
@@ -245,7 +247,9 @@ impl VirtualDisk {
         })
     }
 
-    /// Points the parent `child_depth` levels up the chain at a new path.
+    /// Points a disk in the chain at a new path of its parent. The disk
+    /// itself, the leaf of the chain, is at `child_depth` 1, and its parent
+    /// at 2.
     pub fn set_parent_path_at_depth(
         &self,
         child_depth: u32,
@@ -260,8 +264,7 @@ impl VirtualDisk {
         })
     }
 
-    /// Points a differencing disk at a new parent, checked against the
-    /// parent's linkage ID.
+    /// Points a differencing disk at the parent with this linkage ID and path.
     pub fn set_parent_locator(&self, linkage_id: Guid, parent: impl AsRef<Path>) -> Result<()> {
         let parent = wide_path(parent.as_ref())?;
         self.set(sys::SET_VIRTUAL_DISK_INFO_PARENT_LOCATOR, |info| {
@@ -339,7 +342,7 @@ impl VirtualDisk {
         }
     }
 
-    /// Writes a metadata item.
+    /// Writes a metadata item, of at most 1 MiB.
     pub fn set_metadata(&self, item: Guid, data: &[u8]) -> Result<()> {
         let item = guid(item);
         let size = u32::try_from(data.len()).map_err(|_| {
@@ -356,8 +359,9 @@ impl VirtualDisk {
         check(unsafe { sys::DeleteVirtualDiskMetadata(self.raw(), &item) })
     }
 
-    /// Takes a snapshot of a VHD set, with ID `snapshot`. A `writeable`
-    /// snapshot stays writable.
+    /// Takes a snapshot of a VHD set, with the ID `snapshot`. It is read-only,
+    /// or with `writeable` one that can be written to as well.
+    /// [`OpenOptions::snapshot_id`](crate::OpenOptions::snapshot_id) opens it.
     pub fn take_snapshot(&self, snapshot: Guid, writeable: bool) -> Result<()> {
         let mut parameters = sys::TAKE_SNAPSHOT_VHDSET_PARAMETERS {
             Version: sys::TAKE_SNAPSHOT_VHDSET_VERSION_1,
@@ -373,8 +377,11 @@ impl VirtualDisk {
         check(unsafe { sys::TakeSnapshotVhdSet(self.raw(), &parameters, flags) })
     }
 
-    /// Deletes a snapshot of a VHD set. `persist_rct` keeps its change
-    /// tracking information.
+    /// Deletes a snapshot of a VHD set. `persist_rct` leaves a reference
+    /// point behind, so that the changes since the snapshot can still be
+    /// queried. It needs [change tracking](Self::set_change_tracking) to be on.
+    ///
+    /// This succeeds too if there is no such snapshot.
     pub fn delete_snapshot(&self, snapshot: Guid, persist_rct: bool) -> Result<()> {
         let mut parameters = sys::DELETE_SNAPSHOT_VHDSET_PARAMETERS {
             Version: sys::DELETE_SNAPSHOT_VHDSET_VERSION_1,
@@ -390,12 +397,15 @@ impl VirtualDisk {
         check(unsafe { sys::DeleteSnapshotVhdSet(self.raw(), &parameters, flags) })
     }
 
-    /// Makes `snapshot` the VHD set's current state, recording the current
-    /// leaf as `leaf_snapshot`. A `writeable` result stays writable.
+    /// Goes back to `snapshot`. `writeable` says that it's a writable one. It's
+    /// a read-only one from then on, as the current state builds on it.
+    ///
+    /// The data since the last snapshot is kept as a writable snapshot with the
+    /// ID `keep_current_as`, and is lost without one.
     pub fn apply_snapshot(
         &self,
         snapshot: Guid,
-        leaf_snapshot: Guid,
+        keep_current_as: Option<Guid>,
         writeable: bool,
     ) -> Result<()> {
         let mut parameters = sys::APPLY_SNAPSHOT_VHDSET_PARAMETERS {
@@ -403,7 +413,7 @@ impl VirtualDisk {
             ..Default::default()
         };
         parameters.Anonymous.Version1.SnapshotId = guid(snapshot);
-        parameters.Anonymous.Version1.LeafSnapshotId = guid(leaf_snapshot);
+        parameters.Anonymous.Version1.LeafSnapshotId = guid(keep_current_as.unwrap_or(Guid::NIL));
         let flags = if writeable {
             sys::APPLY_SNAPSHOT_VHDSET_FLAG_WRITEABLE
         } else {
@@ -433,10 +443,16 @@ impl VirtualDisk {
         check(unsafe { sys::ModifyVhdSet(self.raw(), &parameters, flags) })
     }
 
-    /// Records a new file path for a snapshot of a VHD set.
-    pub fn set_snapshot_path(&self, snapshot: Guid, path: impl AsRef<Path>) -> Result<()> {
+    /// Records a new file path for a snapshot of a VHD set. `writeable` says
+    /// that it is a writable one.
+    pub fn set_snapshot_path(
+        &self,
+        snapshot: Guid,
+        path: impl AsRef<Path>,
+        writeable: bool,
+    ) -> Result<()> {
         let path = wide_path(path.as_ref())?;
-        self.modify_vhdset(sys::MODIFY_VHDSET_SNAPSHOT_PATH, false, |p| {
+        self.modify_vhdset(sys::MODIFY_VHDSET_SNAPSHOT_PATH, writeable, |p| {
             p.SnapshotPath = sys::MODIFY_VHDSET_PARAMETERS_0_0 {
                 SnapshotId: guid(snapshot),
                 SnapshotFilePath: path.as_ptr(),
@@ -444,14 +460,16 @@ impl VirtualDisk {
         })
     }
 
-    /// Removes a snapshot entry from a VHD set without touching its file.
+    /// Removes a snapshot's entry from a VHD set without touching its file.
+    /// `writeable` says that it is a writable snapshot.
     pub fn remove_snapshot_entry(&self, snapshot: Guid, writeable: bool) -> Result<()> {
         self.modify_vhdset(sys::MODIFY_VHDSET_REMOVE_SNAPSHOT, writeable, |p| {
             p.SnapshotId = guid(snapshot)
         })
     }
 
-    /// Sets the path a VHD set gives the files of new snapshots.
+    /// Records a new file path for the current state of a VHD set, the disk
+    /// that writes go to.
     pub fn set_default_snapshot_path(&self, path: impl AsRef<Path>) -> Result<()> {
         let path = wide_path(path.as_ref())?;
         self.modify_vhdset(sys::MODIFY_VHDSET_DEFAULT_SNAPSHOT_PATH, false, |p| {
@@ -464,11 +482,12 @@ const fn sys_guid_nil() -> windows_sys::core::GUID {
     guid(Guid::NIL)
 }
 
-/// The storage a volume, disk or file depends on, such as the virtual disk
-/// files behind an attached disk.
+/// The virtual disks that `object` is on, with
+/// [`DependencyQuery::HOST_VOLUMES`], or the attached ones whose files are on
+/// it, without.
 ///
-/// `object` is a handle to a volume (`\\.\C:`), a file, or with
-/// [`DependencyQuery::DISK_HANDLE`] a disk, including a [`VirtualDisk`].
+/// `object` is a handle to a volume (`\\.\C:`) or a folder on it, or to a disk
+/// with [`DependencyQuery::DISK_HANDLE`].
 pub fn storage_dependencies(
     object: BorrowedHandle<'_>,
     query: DependencyQuery,
@@ -513,7 +532,7 @@ pub fn storage_dependencies(
             .map(|entry| StorageDependency {
                 flags: DependencyFlags::from_bits_retain(entry.DependencyTypeFlags as u32),
                 provider_flags: entry.ProviderSpecificFlags,
-                storage_type: Some(from_storage_type(entry.VirtualStorageType)),
+                storage_type: from_storage_type(entry.VirtualStorageType),
                 ancestor_level: entry.AncestorLevel,
                 device_name: text(entry.DependencyDeviceName),
                 host_volume_name: text(entry.HostVolumeName),

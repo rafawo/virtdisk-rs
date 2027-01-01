@@ -189,25 +189,29 @@ pub struct ChangeTracking {
     pub most_recent_id: String,
 }
 
-/// A storage object that a disk, volume or file depends on.
+/// A virtual disk that a volume or disk is on, or whose file is on it, as
+/// [`storage_dependencies`](crate::storage_dependencies) reports it.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub struct StorageDependency {
-    /// What the dependency is.
+    /// What kind of virtual disk it is.
     pub flags: DependencyFlags,
     /// Provider specific flags.
     pub provider_flags: u32,
-    /// The dependency's storage type.
-    pub storage_type: Option<StorageType>,
-    /// How many levels up the chain the dependency is: 1 for the immediate
-    /// one.
+    /// The virtual disk's storage type.
+    pub storage_type: StorageType,
+    /// Where in its differencing chain the virtual disk is: 0 for the disk at
+    /// the bottom, which has no parent, and the most for the one that is
+    /// attached. The others have [`DependencyFlags::PARENT`].
     pub ancestor_level: u32,
-    /// The dependency's device name.
+    /// The device that the virtual disk is attached as, such as
+    /// `\\.\PhysicalDrive2`.
     pub device_name: String,
-    /// The volume the dependency's file is on.
+    /// The volume that the virtual disk's file is on, as `\\?\Volume{..}`.
     pub host_volume_name: String,
-    /// The volume that depends on it.
+    /// The volume on the virtual disk, if the question was about one.
     pub dependent_volume_name: String,
-    /// The dependency's file, relative to `host_volume_name`.
+    /// The virtual disk's file on `host_volume_name`, such as
+    /// `\disks\data.vhdx`.
     pub dependent_volume_relative_path: String,
 }
 

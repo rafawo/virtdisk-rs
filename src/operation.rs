@@ -6,90 +6,206 @@
 // except according to those terms.
 // THE SOURCE CODE IS AVAILABLE UNDER THE ABOVE CHOSEN LICENSE "AS IS", WITH NO WARRANTIES.
 
-//! Asynchronous VirtDisk operations.
+//! Operations that run in the background.
 
 use std::any::Any;
-use std::os::windows::io::{AsHandle, AsRawHandle};
+use std::marker::PhantomData;
+use std::os::windows::io::{AsHandle, AsRawHandle, FromRawHandle, OwnedHandle};
+use std::ptr::NonNull;
 use std::time::Duration;
 
-use windows_sys::Win32::Foundation::ERROR_IO_PENDING;
+use windows_sys::Win32::Foundation::{ERROR_IO_PENDING, ERROR_SUCCESS, HANDLE, WIN32_ERROR};
 use windows_sys::Win32::Storage::Vhd as sys;
 use windows_sys::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
-use winerror_rs::{Error, Result};
+use winerror_rs::{Error, Result, codes};
 use winutils_rs::sync::{Event, Wait};
 
 use crate::disk::VirtualDisk;
+use crate::sys::check;
 use crate::types::Progress;
 
-/// A VirtDisk operation running in the background, such as a merge or a
-/// mirror. Returned by the `*_async` methods of [`VirtualDisk`].
+/// A VirtDisk operation that runs in the background, such as a merge, a mirror
+/// or the creation of a disk.
 ///
-/// It borrows the disk, so the disk stays open while the operation runs.
-/// Dropping an operation that hasn't finished cancels it and waits for the
-/// cancellation, so the operation never outlives the memory it uses.
+/// `T` is what [`wait`](Self::wait) returns: nothing for the `*_async` methods
+/// of [`VirtualDisk`], and the new disk for
+/// [`CreateOptions::create_async`](crate::CreateOptions::create_async).
+///
+/// An operation on a disk borrows it, so the disk stays open while the
+/// operation runs. Dropping an operation that hasn't finished cancels it and
+/// waits for the cancellation, so that it never outlives the memory it uses.
+///
+/// Windows also cancels an operation once the thread that started it ends. The
+/// operation itself can move to other threads.
 #[must_use = "dropping an operation cancels it"]
-pub struct Operation<'a> {
-    disk: &'a VirtualDisk,
-    // Boxed so its address stays fixed while the operation runs, wherever
-    // `Operation` moves.
-    overlapped: Box<OVERLAPPED>,
-    event: Event,
-    // The parameters (and any strings they point to) the operation reads,
-    // kept until it finishes.
-    _parameters: Box<dyn Any>,
-    finished: bool,
+pub struct Operation<'a, T = ()> {
+    // Dropped before `output`, which can be the disk that it works on.
+    pending: Pending,
+    output: T,
+    _disk: PhantomData<&'a VirtualDisk>,
 }
 
-impl core::fmt::Debug for Operation<'_> {
+impl<T> core::fmt::Debug for Operation<'_, T> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("Operation")
-            .field("disk", self.disk)
-            .field("finished", &self.finished)
+            .field("finished", &self.is_finished())
             .finish_non_exhaustive()
     }
 }
 
 impl<'a> Operation<'a> {
-    /// Starts an operation: `start` gets the parameters, at their final
-    /// address, and the `OVERLAPPED` to pass to the VirtDisk function, and
-    /// returns its result. Both stay alive until the operation finishes.
+    /// Starts an operation on `disk`. `start` gets the parameters and the
+    /// `OVERLAPPED` for the VirtDisk function, which both stay where they are
+    /// until the operation has finished, and returns the function's result.
     pub(crate) fn start<P: 'static>(
         disk: &'a VirtualDisk,
         parameters: P,
-        start: impl FnOnce(&P, *const OVERLAPPED) -> u32,
+        start: impl FnOnce(&P, *mut OVERLAPPED) -> WIN32_ERROR,
     ) -> Result<Self> {
-        let parameters = Box::new(parameters);
-        let event = Event::new(true, false)?;
-        let overlapped = Box::new(OVERLAPPED {
-            hEvent: event.as_handle().as_raw_handle(),
-            ..Default::default()
-        });
-        let result = start(&parameters, &*overlapped);
-        let mut operation = Operation {
-            disk,
-            overlapped,
-            event,
-            _parameters: parameters,
-            finished: false,
-        };
-        match result {
-            0 => operation.finished = true,
-            ERROR_IO_PENDING => {}
-            code => {
-                operation.finished = true;
-                return Err(Error::from_win32(code));
-            }
-        }
-        Ok(operation)
+        let pending = Pending::start(parameters, |parameters, overlapped| {
+            (disk.raw(), start(parameters, overlapped))
+        })?;
+        Ok(Self {
+            pending,
+            output: (),
+            _disk: PhantomData,
+        })
     }
+}
 
+impl Operation<'static, VirtualDisk> {
+    /// Starts to create a disk. `start` is as in [`Operation::start`], and also
+    /// gets where `CreateVirtualDisk` puts the new disk's handle.
+    pub(crate) fn create<P: 'static>(
+        parameters: P,
+        start: impl FnOnce(&P, *mut OVERLAPPED, &mut HANDLE) -> WIN32_ERROR,
+    ) -> Result<Self> {
+        let mut handle: HANDLE = core::ptr::null_mut();
+        let pending = Pending::start(parameters, |parameters, overlapped| {
+            let result = start(parameters, overlapped, &mut handle);
+            (handle, result)
+        })?;
+        // SAFETY: the function succeeded, so the handle is a new one that
+        // nothing else owns.
+        let handle = unsafe { OwnedHandle::from_raw_handle(handle) };
+        Ok(Self {
+            pending,
+            output: VirtualDisk { handle },
+            _disk: PhantomData,
+        })
+    }
+}
+
+impl<T> Operation<'_, T> {
     /// How far the operation is.
     pub fn progress(&self) -> Result<Progress> {
+        self.pending.progress()
+    }
+
+    /// Whether the operation has finished, successfully or not.
+    pub fn is_finished(&self) -> bool {
+        self.pending.is_finished()
+    }
+
+    /// Waits for the operation to finish and returns its result.
+    pub fn wait(mut self) -> Result<T> {
+        self.pending.finish()?;
+        Ok(self.output)
+    }
+
+    /// Waits up to `timeout` for the operation to finish. Returns `Ok(true)`
+    /// once it has, `Ok(false)` if it is still running, or the operation's
+    /// error.
+    pub fn wait_timeout(&mut self, timeout: Duration) -> Result<bool> {
+        self.pending.wait_timeout(timeout)
+    }
+
+    /// Asks the operation to stop. It still has to finish: wait for it, or
+    /// drop it, which waits. An operation that was cancelled in time ends with
+    /// `ERROR_OPERATION_ABORTED`.
+    pub fn cancel(&self) -> Result<()> {
+        self.pending.cancel()
+    }
+}
+
+/// An operation the system works on, and the memory that it uses.
+struct Pending {
+    /// The disk the operation works on, which its owner keeps open.
+    disk: HANDLE,
+    /// Until the operation has finished, the system can write to it at any
+    /// time: only use raw pointers.
+    memory: NonNull<Memory<dyn Any>>,
+    event: Event,
+    /// How the operation ended, once that is known.
+    result: Option<Result<()>>,
+}
+
+/// What the system uses while an operation runs. It is on the heap, so that it
+/// stays where it is.
+struct Memory<P: ?Sized> {
+    overlapped: OVERLAPPED,
+    /// The parameters, with the texts they point to.
+    parameters: P,
+}
+
+// SAFETY: every call that `&Pending` and `&mut Pending` make may come from any
+// thread, and only the system uses the memory while the operation runs. Once it
+// has finished, all that is left to do is free it.
+unsafe impl Send for Pending {}
+// SAFETY: as above.
+unsafe impl Sync for Pending {}
+
+impl Pending {
+    /// `start` gets the parameters and the `OVERLAPPED`, and returns the disk
+    /// and the result of the VirtDisk function.
+    fn start<P: 'static>(
+        parameters: P,
+        start: impl FnOnce(&P, *mut OVERLAPPED) -> (HANDLE, WIN32_ERROR),
+    ) -> Result<Self> {
+        let event = Event::new(true, false)?;
+        let overlapped = OVERLAPPED {
+            hEvent: event.as_handle().as_raw_handle(),
+            ..Default::default()
+        };
+        let memory = NonNull::from(Box::leak(Box::new(Memory {
+            overlapped,
+            parameters,
+        })));
+        // SAFETY: the memory is valid until `Pending` frees it. The system only
+        // reads the parameters, so they can be shared with it.
+        let (disk, code) = unsafe {
+            let memory = memory.as_ptr();
+            start(&(*memory).parameters, &raw mut (*memory).overlapped)
+        };
+        let result = match code {
+            ERROR_IO_PENDING => None,
+            ERROR_SUCCESS => Some(Ok(())),
+            code => Some(Err(Error::from_win32(code))),
+        };
+        let pending = Self {
+            disk,
+            memory,
+            event,
+            result,
+        };
+        match &pending.result {
+            Some(Err(error)) => Err(error.clone()),
+            _ => Ok(pending),
+        }
+    }
+
+    fn overlapped(&self) -> *mut OVERLAPPED {
+        // SAFETY: the memory is valid until `self` is dropped, and this only
+        // computes an address.
+        unsafe { &raw mut (*self.memory.as_ptr()).overlapped }
+    }
+
+    fn progress(&self) -> Result<Progress> {
         let mut progress = sys::VIRTUAL_DISK_PROGRESS::default();
-        // SAFETY: the disk handle is valid and the OVERLAPPED is the one the
-        // operation was started with.
-        crate::sys::check(unsafe {
-            sys::GetVirtualDiskOperationProgress(self.disk.raw(), &*self.overlapped, &mut progress)
+        // SAFETY: the disk is open and the operation was started with this
+        // OVERLAPPED.
+        check(unsafe {
+            sys::GetVirtualDiskOperationProgress(self.disk, self.overlapped(), &mut progress)
         })?;
         Ok(Progress {
             status: progress.OperationStatus,
@@ -98,76 +214,62 @@ impl<'a> Operation<'a> {
         })
     }
 
-    /// Whether the operation has finished, successfully or not.
-    pub fn is_finished(&self) -> bool {
-        self.finished || matches!(self.event.wait(Some(Duration::ZERO)), Ok(Wait::Signaled))
+    fn is_finished(&self) -> bool {
+        self.result.is_some() || matches!(self.event.wait(Some(Duration::ZERO)), Ok(Wait::Signaled))
     }
 
-    /// Waits for the operation to finish and returns its result.
-    pub fn wait(mut self) -> Result<()> {
-        self.finish(true).map(|_| ())
-    }
-
-    /// Waits up to `timeout` for the operation to finish. Returns `Ok(true)`
-    /// once it has, `Ok(false)` if it is still running, or the operation's
-    /// error.
-    pub fn wait_timeout(&mut self, timeout: Duration) -> Result<bool> {
-        if self.finished {
-            return Ok(true);
+    fn wait_timeout(&mut self, timeout: Duration) -> Result<bool> {
+        if self.result.is_none() && self.event.wait(Some(timeout))? == Wait::TimedOut {
+            return Ok(false);
         }
-        match self.event.wait(Some(timeout))? {
-            Wait::TimedOut => Ok(false),
-            Wait::Signaled => self.finish(true),
-        }
+        self.finish().map(|()| true)
     }
 
-    /// Asks the operation to stop. It still has to finish: wait for it, or
-    /// drop it, which waits.
-    pub fn cancel(&self) -> Result<()> {
-        if self.finished {
+    fn cancel(&self) -> Result<()> {
+        if self.result.is_some() {
             return Ok(());
         }
-        // SAFETY: the disk handle is valid and the OVERLAPPED is the
-        // operation's.
-        let ok = unsafe { CancelIoEx(self.disk.raw(), &*self.overlapped) };
-        if ok == 0 {
+        // SAFETY: the disk is open and the OVERLAPPED is the operation's.
+        if unsafe { CancelIoEx(self.disk, self.overlapped()) } != 0 {
+            return Ok(());
+        }
+        let error = Error::from_last_error();
+        if error.code() == codes::ERROR_NOT_FOUND {
+            // It has just finished.
+            return Ok(());
+        }
+        Err(error)
+    }
+
+    /// Waits for the operation to finish, and keeps its result for the next
+    /// time.
+    fn finish(&mut self) -> Result<()> {
+        if let Some(result) = &self.result {
+            return result.clone();
+        }
+        let mut transferred = 0u32;
+        // SAFETY: the disk is open and the OVERLAPPED is the operation's. The
+        // call returns once the operation has finished.
+        let ok = unsafe { GetOverlappedResult(self.disk, self.overlapped(), &mut transferred, 1) };
+        let result = if ok == 0 {
             Err(Error::from_last_error())
         } else {
             Ok(())
-        }
-    }
-
-    fn finish(&mut self, wait: bool) -> Result<bool> {
-        if self.finished {
-            return Ok(true);
-        }
-        let mut transferred = 0u32;
-        // SAFETY: the disk handle is valid and the OVERLAPPED is the
-        // operation's; with `wait` the call returns only once it is done.
-        let ok = unsafe {
-            GetOverlappedResult(
-                self.disk.raw(),
-                &*self.overlapped,
-                &mut transferred,
-                wait.into(),
-            )
         };
-        self.finished = true;
-        if ok == 0 {
-            Err(Error::from_last_error())
-        } else {
-            Ok(true)
-        }
+        self.result = Some(result.clone());
+        result
     }
 }
 
-impl Drop for Operation<'_> {
+impl Drop for Pending {
     fn drop(&mut self) {
-        if !self.finished {
+        if self.result.is_none() {
             let _ = self.cancel();
-            // Wait for the cancellation, so the OVERLAPPED and the event are
-            // not freed while the operation still uses them.
-            let _ = self.finish(true);
+            // The system uses the memory until the operation has finished.
+            let _ = self.finish();
         }
+        // SAFETY: the memory came from `Box::leak`, and nothing uses it any
+        // more.
+        drop(unsafe { Box::from_raw(self.memory.as_ptr()) });
     }
 }

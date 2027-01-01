@@ -12,7 +12,7 @@ use std::ops::Range;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::{Path, PathBuf};
 
-use windows_sys::Win32::Foundation::HANDLE;
+use windows_sys::Win32::Foundation::{HANDLE, WIN32_ERROR};
 use windows_sys::Win32::Storage::Vhd as sys;
 use windows_sys::Win32::System::IO::OVERLAPPED;
 use winerror_rs::{Error, Result, codes};
@@ -119,38 +119,38 @@ impl VirtualDisk {
         check(unsafe { sys::AddVirtualDiskParent(self.raw(), parent.as_ptr()) })
     }
 
-    fn compact_params() -> sys::COMPACT_VIRTUAL_DISK_PARAMETERS {
-        sys::COMPACT_VIRTUAL_DISK_PARAMETERS {
-            Version: sys::COMPACT_VIRTUAL_DISK_VERSION_1,
-            ..Default::default()
-        }
-    }
-
-    fn compact_call(
-        &self,
-        flags: CompactFlags,
-        parameters: &sys::COMPACT_VIRTUAL_DISK_PARAMETERS,
-        overlapped: *const OVERLAPPED,
-    ) -> u32 {
-        // SAFETY: the handle is valid; the parameters and the OVERLAPPED live
-        // until the operation finishes (see `Operation::start`).
-        unsafe { sys::CompactVirtualDisk(self.raw(), flags.bits() as i32, parameters, overlapped) }
-    }
-
-    /// Shrinks the file by reclaiming unused blocks. The disk should be
-    /// detached, or attached read-only.
+    /// Shrinks the file of a dynamic or differencing disk by giving back
+    /// blocks that hold nothing.
+    ///
+    /// On a disk that is attached read-only, those are the blocks that its
+    /// NTFS file system doesn't use. On a detached one, they are the blocks
+    /// full of zeros.
     pub fn compact(&self, flags: CompactFlags) -> Result<()> {
-        check(self.compact_call(flags, &Self::compact_params(), core::ptr::null()))
+        self.compact_async(flags)?.wait()
     }
 
     /// [`compact`](Self::compact) in the background.
     pub fn compact_async(&self, flags: CompactFlags) -> Result<Operation<'_>> {
-        Operation::start(self, Self::compact_params(), |p, o| {
-            self.compact_call(flags, p, o)
+        let parameters = sys::COMPACT_VIRTUAL_DISK_PARAMETERS {
+            Version: sys::COMPACT_VIRTUAL_DISK_VERSION_1,
+            ..Default::default()
+        };
+        Operation::start(self, parameters, |parameters, overlapped| {
+            // SAFETY: the handle is valid, and the parameters and the
+            // OVERLAPPED stay where they are until the operation has finished.
+            unsafe {
+                sys::CompactVirtualDisk(self.raw(), flags.bits() as i32, parameters, overlapped)
+            }
         })
     }
 
-    fn merge_params(merge: Merge) -> sys::MERGE_VIRTUAL_DISK_PARAMETERS {
+    /// Merges a differencing disk into its parents.
+    pub fn merge(&self, merge: Merge) -> Result<()> {
+        self.merge_async(merge)?.wait()
+    }
+
+    /// [`merge`](Self::merge) in the background.
+    pub fn merge_async(&self, merge: Merge) -> Result<Operation<'_>> {
         let mut parameters = sys::MERGE_VIRTUAL_DISK_PARAMETERS::default();
         match merge {
             Merge::Depth(depth) => {
@@ -166,111 +166,77 @@ impl VirtualDisk {
                 parameters.Anonymous.Version2.MergeTargetDepth = target_depth;
             }
         }
-        parameters
-    }
-
-    fn merge_call(
-        &self,
-        parameters: &sys::MERGE_VIRTUAL_DISK_PARAMETERS,
-        overlapped: *const OVERLAPPED,
-    ) -> u32 {
-        // SAFETY: as in `compact_call`.
-        unsafe {
-            sys::MergeVirtualDisk(
-                self.raw(),
-                sys::MERGE_VIRTUAL_DISK_FLAG_NONE,
-                parameters,
-                overlapped,
-            )
-        }
-    }
-
-    /// Merges a differencing disk into its parents.
-    pub fn merge(&self, merge: Merge) -> Result<()> {
-        check(self.merge_call(&Self::merge_params(merge), core::ptr::null()))
-    }
-
-    /// [`merge`](Self::merge) in the background.
-    pub fn merge_async(&self, merge: Merge) -> Result<Operation<'_>> {
-        Operation::start(self, Self::merge_params(merge), |p, o| {
-            self.merge_call(p, o)
+        Operation::start(self, parameters, |parameters, overlapped| {
+            // SAFETY: as in `compact_async`.
+            unsafe {
+                sys::MergeVirtualDisk(
+                    self.raw(),
+                    sys::MERGE_VIRTUAL_DISK_FLAG_NONE,
+                    parameters,
+                    overlapped,
+                )
+            }
         })
     }
 
-    fn expand_params(new_size: u64) -> sys::EXPAND_VIRTUAL_DISK_PARAMETERS {
+    /// Grows a detached fixed or dynamic disk to `new_size` bytes. It makes
+    /// the differencing disks over this one useless.
+    ///
+    /// [`resize`](Self::resize) does the same, and can also shrink a disk.
+    pub fn expand(&self, new_size: u64) -> Result<()> {
+        self.expand_async(new_size)?.wait()
+    }
+
+    /// [`expand`](Self::expand) in the background.
+    pub fn expand_async(&self, new_size: u64) -> Result<Operation<'_>> {
         let mut parameters = sys::EXPAND_VIRTUAL_DISK_PARAMETERS {
             Version: sys::EXPAND_VIRTUAL_DISK_VERSION_1,
             ..Default::default()
         };
         parameters.Anonymous.Version1.NewSize = new_size;
-        parameters
-    }
-
-    fn expand_call(
-        &self,
-        parameters: &sys::EXPAND_VIRTUAL_DISK_PARAMETERS,
-        overlapped: *const OVERLAPPED,
-    ) -> u32 {
-        // SAFETY: as in `compact_call`.
-        unsafe {
-            sys::ExpandVirtualDisk(
-                self.raw(),
-                sys::EXPAND_VIRTUAL_DISK_FLAG_NONE,
-                parameters,
-                overlapped,
-            )
-        }
-    }
-
-    /// Grows a VHD (not VHDX) to `new_size` bytes. Use
-    /// [`resize`](Self::resize) for VHDX files.
-    pub fn expand(&self, new_size: u64) -> Result<()> {
-        check(self.expand_call(&Self::expand_params(new_size), core::ptr::null()))
-    }
-
-    /// [`expand`](Self::expand) in the background.
-    pub fn expand_async(&self, new_size: u64) -> Result<Operation<'_>> {
-        Operation::start(self, Self::expand_params(new_size), |p, o| {
-            self.expand_call(p, o)
+        Operation::start(self, parameters, |parameters, overlapped| {
+            // SAFETY: as in `compact_async`.
+            unsafe {
+                sys::ExpandVirtualDisk(
+                    self.raw(),
+                    sys::EXPAND_VIRTUAL_DISK_FLAG_NONE,
+                    parameters,
+                    overlapped,
+                )
+            }
         })
     }
 
-    fn resize_params(new_size: u64) -> sys::RESIZE_VIRTUAL_DISK_PARAMETERS {
+    /// Grows a disk to `new_size` bytes, or shrinks one in a VHDX file. A size
+    /// before the end of the last partition is an error, unless `flags` allow
+    /// it. The size must be 0 with
+    /// [`ResizeFlags::RESIZE_TO_SMALLEST_SAFE_VIRTUAL_SIZE`].
+    pub fn resize(&self, new_size: u64, flags: ResizeFlags) -> Result<()> {
+        self.resize_async(new_size, flags)?.wait()
+    }
+
+    /// [`resize`](Self::resize) in the background.
+    pub fn resize_async(&self, new_size: u64, flags: ResizeFlags) -> Result<Operation<'_>> {
         let mut parameters = sys::RESIZE_VIRTUAL_DISK_PARAMETERS {
             Version: sys::RESIZE_VIRTUAL_DISK_VERSION_1,
             ..Default::default()
         };
         parameters.Anonymous.Version1.NewSize = new_size;
-        parameters
-    }
-
-    fn resize_call(
-        &self,
-        flags: ResizeFlags,
-        parameters: &sys::RESIZE_VIRTUAL_DISK_PARAMETERS,
-        overlapped: *const OVERLAPPED,
-    ) -> u32 {
-        // SAFETY: as in `compact_call`.
-        unsafe { sys::ResizeVirtualDisk(self.raw(), flags.bits() as i32, parameters, overlapped) }
-    }
-
-    /// Grows or shrinks a VHDX to `new_size` bytes. Shrinking stops at the
-    /// end of the last partition unless `flags` allow more.
-    pub fn resize(&self, new_size: u64, flags: ResizeFlags) -> Result<()> {
-        check(self.resize_call(flags, &Self::resize_params(new_size), core::ptr::null()))
-    }
-
-    /// [`resize`](Self::resize) in the background.
-    pub fn resize_async(&self, new_size: u64, flags: ResizeFlags) -> Result<Operation<'_>> {
-        Operation::start(self, Self::resize_params(new_size), |p, o| {
-            self.resize_call(flags, p, o)
+        Operation::start(self, parameters, |parameters, overlapped| {
+            // SAFETY: as in `compact_async`.
+            unsafe {
+                sys::ResizeVirtualDisk(self.raw(), flags.bits() as i32, parameters, overlapped)
+            }
         })
     }
 
-    /// Starts mirroring the disk into `mirror`. The operation keeps running
-    /// once the copy is in sync, writing to both files, until it is
-    /// cancelled or [`break_mirror`](Self::break_mirror) switches the disk
-    /// to the mirror.
+    /// Starts mirroring the disk into the file `mirror`. The operation keeps
+    /// running once the copy is complete, and writes go to both files, until
+    /// [`break_mirror`](Self::break_mirror) switches the disk to the mirror.
+    /// Cancelling the operation keeps the original file.
+    ///
+    /// The copy is complete once the current value of
+    /// [`Operation::progress`] is the total one.
     pub fn mirror(&self, mirror: impl AsRef<Path>, flags: MirrorFlags) -> Result<Operation<'_>> {
         let path = wide_path(mirror.as_ref())?;
         let mut parameters = sys::MIRROR_VIRTUAL_DISK_PARAMETERS {
@@ -281,7 +247,7 @@ impl VirtualDisk {
         // pointer stays valid until the operation finishes.
         parameters.Anonymous.Version1.MirrorVirtualDiskPath = path.as_ptr();
         Operation::start(self, (parameters, path), |(parameters, _), overlapped| {
-            // SAFETY: as in `compact_call`.
+            // SAFETY: as in `compact_async`.
             unsafe {
                 sys::MirrorVirtualDisk(self.raw(), flags.bits() as i32, parameters, overlapped)
             }
@@ -295,9 +261,14 @@ impl VirtualDisk {
         check(unsafe { sys::BreakMirrorVirtualDisk(self.raw()) })
     }
 
-    /// Starts forking the disk into `path`, or into an existing file there
-    /// if `existing_file`. Finish with [`complete_fork`](Self::complete_fork)
-    /// once the operation is done.
+    /// Starts copying the disk into the file `path`, or into an existing file
+    /// there if `existing_file`. The operation keeps running once the copy is
+    /// complete, until [`complete_fork`](Self::complete_fork) switches the disk
+    /// to the copy. The original file stays as it was then.
+    ///
+    /// The copy is complete once the current value of
+    /// [`Operation::progress`] is the total one. It needs a disk opened without
+    /// [`OpenOptions::access`] and [`OpenOptions::rw_depth`].
     pub fn fork(&self, path: impl AsRef<Path>, existing_file: bool) -> Result<Operation<'_>> {
         let path = wide_path(path.as_ref())?;
         let flags = if existing_file {
@@ -312,23 +283,25 @@ impl VirtualDisk {
         // As in `mirror`, the path's buffer lives as long as the operation.
         parameters.Anonymous.Version1.ForkedVirtualDiskPath = path.as_ptr();
         Operation::start(self, (parameters, path), |(parameters, _), overlapped| {
-            // SAFETY: as in `compact_call`. The API declares the OVERLAPPED
-            // mutable but only the system writes to it.
-            unsafe { sys::ForkVirtualDisk(self.raw(), flags, parameters, overlapped.cast_mut()) }
+            // SAFETY: as in `compact_async`.
+            unsafe { sys::ForkVirtualDisk(self.raw(), flags, parameters, overlapped) }
         })
     }
 
-    /// Completes a fork started with [`fork`](Self::fork).
+    /// Completes a fork started with [`fork`](Self::fork): the disk goes on in
+    /// the new file.
     pub fn complete_fork(&self) -> Result<()> {
         // SAFETY: the handle is valid for the lifetime of self.
         check(unsafe { sys::CompleteForkVirtualDisk(self.raw()) })
     }
 
-    /// The ranges of the disk that changed since the resilient change tracking
-    /// ID `since`, within `range`.
+    /// The parts of `range` that changed since `since`, an ID of the
+    /// resilient change tracking (RCT).
     ///
-    /// Get IDs from [`change_tracking`](Self::change_tracking) after
-    /// enabling it with [`set_change_tracking`](Self::set_change_tracking).
+    /// [`set_change_tracking`](Self::set_change_tracking) turns the tracking
+    /// on, and [`change_tracking`](Self::change_tracking) has the newest ID. It
+    /// stays the newest while the disk changes, also after closing the disk. A
+    /// [snapshot](Self::take_snapshot) of a VHD set starts a new one.
     pub fn query_changes(&self, since: &str, range: Range<u64>) -> Result<Vec<Range<u64>>> {
         let since = wide_str(since)?;
         let mut changes = Vec::new();
@@ -364,10 +337,18 @@ impl VirtualDisk {
         Ok(changes)
     }
 
-    /// Sends a SCSI command straight to the disk.
+    /// Sends a SCSI command, the bytes of a command descriptor block (`cdb`),
+    /// straight to the disk.
     ///
-    /// `rsvd_handle` sends it over the shared virtual disk protocol (RSVD)
-    /// for a VHD set or shared VHDX.
+    /// Success only means that the disk got the command:
+    /// [`ScsiResponse::scsi_status`] tells how the command itself went.
+    /// `srb_flags` are the `SRB_FLAGS_*` values of `srb.h`. `rsvd_handle`
+    /// sends the command over the protocol for shared disks on a file server
+    /// (RSVD), for a handle that was opened that way.
+    ///
+    /// **Not tested** with a disk that takes commands: Windows answers with
+    /// `ERROR_BAD_COMMAND` for the local disks that the tests of this crate
+    /// have.
     pub fn raw_scsi(
         &self,
         cdb: &[u8],
@@ -427,14 +408,14 @@ impl VirtualDisk {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Merge {
     /// Merge the disk into its parents, `depth` levels up: 1 merges into the
-    /// immediate parent. Needs a disk opened with the older parameters,
-    /// [`OpenOptions::rw_depth`] of at least `depth + 1` and an
-    /// [`OpenOptions::access`] that includes [`AccessMask::METAOPS`].
+    /// immediate parent. It needs a disk opened with an
+    /// [`OpenOptions::rw_depth`] of at least `depth + 1`, and with
+    /// [`AccessMask::METAOPS`] in its [`OpenOptions::access`].
     Depth(u32),
     /// Merge the levels from `source_depth` into `target_depth`, counting
     /// the disk itself as 1: `Range { source_depth: 1, target_depth: 2 }`
-    /// merges the disk into its parent. Needs a disk opened with the default
-    /// parameters.
+    /// merges the disk into its parent. It needs a disk opened without
+    /// [`OpenOptions::rw_depth`] and [`OpenOptions::access`].
     Range {
         /// The first level to merge from.
         source_depth: u32,
@@ -457,7 +438,8 @@ pub enum ScsiData<'a> {
 /// The result of a [`VirtualDisk::raw_scsi`] command.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct ScsiResponse {
-    /// The SCSI status byte.
+    /// How the command went: an `SRB_STATUS_*` value of `srb.h`, such as 1
+    /// (`SRB_STATUS_SUCCESS`).
     pub scsi_status: u8,
     /// How many bytes of sense data were written.
     pub sense_length: u8,
@@ -467,11 +449,15 @@ pub struct ScsiResponse {
 
 /// Options for [`VirtualDisk::open`].
 ///
-/// By default the disk opens read-write with the newest parameters, which
-/// every operation accepts. [`access`](Self::access) and
-/// [`rw_depth`](Self::rw_depth) switch to the older parameters, which VHD
-/// files opened for some operations need; they can't be combined with the
-/// newer options.
+/// By default the disk opens read-write with the newer parameters of
+/// `OpenVirtualDisk`, which most operations work with.
+/// [`access`](Self::access) and [`rw_depth`](Self::rw_depth) switch to the
+/// older ones, which [`Merge::Depth`] needs. The two can't be combined with the
+/// other options, except for [`flags`](Self::flags) and
+/// [`storage_type`](Self::storage_type).
+///
+/// An ISO image is read-only: open it with [`read_only`](Self::read_only), and
+/// attach it with [`AttachFlags::READ_ONLY`].
 #[derive(Clone, Debug)]
 pub struct OpenOptions {
     path: PathBuf,
@@ -531,7 +517,10 @@ impl OpenOptions {
         self
     }
 
-    /// Open a snapshot of a VHD set.
+    /// Open a snapshot of a VHD set. One that was
+    /// [taken](VirtualDisk::take_snapshot) read-only opens only with
+    /// [`read_only`](Self::read_only), and a writable one only without it.
+    /// Otherwise Windows says that there is no such snapshot.
     pub fn snapshot_id(mut self, snapshot: Guid) -> Self {
         self.snapshot_id = Some(snapshot);
         self
@@ -625,7 +614,7 @@ pub struct CreateOptions<'a> {
     source: Option<(PathBuf, Option<StorageType>)>,
     open_flags: OpenFlags,
     resiliency_guid: Option<Guid>,
-    source_limit: Option<String>,
+    source_limit: Option<SourceLimit>,
     backing_storage: Option<StorageType>,
     pmem_address_abstraction: Option<Guid>,
     data_alignment: u64,
@@ -652,8 +641,9 @@ impl<'a> CreateOptions<'a> {
         self
     }
 
-    /// The virtual size in bytes. A differencing disk or a copy takes its
-    /// parent's or source's size when this is 0.
+    /// The virtual size in bytes. A differencing disk has the size of its
+    /// parent, and this must stay 0. A copy has the size of its source when
+    /// this is 0, and can be larger.
     pub fn size(mut self, bytes: u64) -> Self {
         self.size = bytes;
         self
@@ -683,7 +673,7 @@ impl<'a> CreateOptions<'a> {
         self
     }
 
-    /// Makes a differencing disk over `parent`.
+    /// Makes a differencing disk over the virtual disk file `parent`.
     pub fn parent(mut self, parent: impl AsRef<Path>) -> Self {
         self.parent = Some((parent.as_ref().to_owned(), None));
         self
@@ -696,7 +686,8 @@ impl<'a> CreateOptions<'a> {
     }
 
     /// Fills the new disk with a copy of `source`: a virtual disk file, or a
-    /// physical disk such as `\\.\PhysicalDrive1`.
+    /// physical disk such as `\\.\PhysicalDrive1`, which should be created with
+    /// [`CreateFlags::PREVENT_WRITES_TO_SOURCE_DISK`].
     pub fn source(mut self, source: impl AsRef<Path>) -> Self {
         self.source = Some((source.as_ref().to_owned(), None));
         self
@@ -720,10 +711,20 @@ impl<'a> CreateOptions<'a> {
         self
     }
 
-    /// With [`CreateFlags::USE_CHANGE_TRACKING_SOURCE_LIMIT`], copy only the
-    /// source's changes since this change tracking ID.
-    pub fn source_limit(mut self, change_tracking_id: &str) -> Self {
-        self.source_limit = Some(change_tracking_id.to_owned());
+    /// Copies only what changed in the source since this change tracking ID,
+    /// which [`VirtualDisk::change_tracking`] had then. The new disk needs a
+    /// [`parent`](Self::parent) with everything else, such as a copy of the
+    /// source from that time.
+    pub fn source_changes_since(mut self, change_tracking_id: &str) -> Self {
+        self.source_limit = Some(SourceLimit::ChangesSince(change_tracking_id.to_owned()));
+        self
+    }
+
+    /// Copies only what the disks above `base` hold, where `base` is a file in
+    /// the source's differencing chain. The new disk needs `base`, or a copy of
+    /// it, as its [`parent`](Self::parent).
+    pub fn source_above(mut self, base: impl AsRef<Path>) -> Self {
+        self.source_limit = Some(SourceLimit::Above(base.as_ref().to_owned()));
         self
     }
 
@@ -753,29 +754,47 @@ impl<'a> CreateOptions<'a> {
 
     /// Creates the disk and returns it open.
     pub fn create(&self) -> Result<VirtualDisk> {
-        let path = wide_path(&self.path)?;
-        let storage = storage_type(
-            self.storage
-                .unwrap_or_else(|| StorageType::for_path(&self.path)),
-        );
-        let parent = self
-            .parent
-            .as_ref()
-            .map(|(path, _)| wide_path(path))
-            .transpose()?;
-        let source = self
-            .source
-            .as_ref()
-            .map(|(path, _)| wide_path(path))
-            .transpose()?;
-        let source_limit = self.source_limit.as_deref().map(wide_str).transpose()?;
-        let side_type = |side: &Option<(PathBuf, Option<StorageType>)>| {
-            storage_type(
-                side.as_ref()
-                    .and_then(|(_, storage)| *storage)
-                    .unwrap_or_default(),
-            )
+        let mut handle: HANDLE = core::ptr::null_mut();
+        check(
+            self.parameters()?
+                .create(core::ptr::null_mut(), &mut handle),
+        )?;
+        // SAFETY: the call succeeded, so the handle is valid and owned by us.
+        let handle = unsafe { OwnedHandle::from_raw_handle(handle) };
+        Ok(VirtualDisk { handle })
+    }
+
+    /// [`create`](Self::create) in the background, for disks that take a while:
+    /// fixed ones and copies. [`Operation::wait`] returns the disk.
+    pub fn create_async(&self) -> Result<Operation<'static, VirtualDisk>> {
+        Operation::create(self.parameters()?, |parameters, overlapped, handle| {
+            parameters.create(overlapped, handle)
+        })
+    }
+
+    fn parameters(&self) -> Result<CreateParameters> {
+        let storage = self.storage;
+        let storage = storage.unwrap_or_else(|| StorageType::for_path(&self.path));
+        let wide = |side: &Option<(PathBuf, Option<StorageType>)>| {
+            side.as_ref().map(|(path, _)| wide_path(path)).transpose()
         };
+        let side_type = |side: &Option<(PathBuf, Option<StorageType>)>| {
+            let storage = side.as_ref().and_then(|(_, storage)| *storage);
+            storage_type(storage.unwrap_or_default())
+        };
+        let mut flags = self.flags;
+        let source_limit = match &self.source_limit {
+            None => None,
+            Some(SourceLimit::ChangesSince(id)) => {
+                flags |= CreateFlags::USE_CHANGE_TRACKING_SOURCE_LIMIT;
+                Some(wide_str(id)?)
+            }
+            Some(SourceLimit::Above(path)) => {
+                flags -= CreateFlags::USE_CHANGE_TRACKING_SOURCE_LIMIT;
+                Some(wide_path(path)?)
+            }
+        };
+        let texts = [wide(&self.parent)?, wide(&self.source)?, source_limit];
 
         let mut parameters = sys::CREATE_VIRTUAL_DISK_PARAMETERS {
             Version: if self.pmem_address_abstraction.is_some() || self.data_alignment != 0 {
@@ -795,39 +814,66 @@ impl<'a> CreateOptions<'a> {
             BlockSizeInBytes: self.block_size,
             SectorSizeInBytes: self.sector_size,
             PhysicalSectorSizeInBytes: self.physical_sector_size,
-            ParentPath: opt_ptr(&parent),
-            SourcePath: opt_ptr(&source),
+            ParentPath: opt_ptr(&texts[0]),
+            SourcePath: opt_ptr(&texts[1]),
             OpenFlags: self.open_flags.bits() as i32,
             ParentVirtualStorageType: side_type(&self.parent),
             SourceVirtualStorageType: side_type(&self.source),
             ResiliencyGuid: guid(self.resiliency_guid.unwrap_or(Guid::NIL)),
-            SourceLimitPath: opt_ptr(&source_limit),
+            SourceLimitPath: opt_ptr(&texts[2]),
             BackingStorageType: storage_type(self.backing_storage.unwrap_or_default()),
             PmemAddressAbstractionType: guid(self.pmem_address_abstraction.unwrap_or(Guid::NIL)),
             DataAlignment: self.data_alignment,
         };
-        let security = self
-            .security
-            .map_or(core::ptr::null_mut(), |sd| sd.as_ptr());
-        let mut handle: HANDLE = core::ptr::null_mut();
-        // SAFETY: every pointer is valid for the call; on success the handle
-        // is ours to own.
-        check(unsafe {
+        Ok(CreateParameters {
+            storage: storage_type(storage),
+            path: wide_path(&self.path)?,
+            security: self.security.cloned(),
+            flags,
+            parameters,
+            _texts: texts,
+        })
+    }
+}
+
+/// What a source is copied down to.
+#[derive(Clone, Debug)]
+enum SourceLimit {
+    ChangesSince(String),
+    Above(PathBuf),
+}
+
+/// The arguments of `CreateVirtualDisk`.
+struct CreateParameters {
+    storage: sys::VIRTUAL_STORAGE_TYPE,
+    path: Vec<u16>,
+    security: Option<SecurityDescriptor>,
+    flags: CreateFlags,
+    parameters: sys::CREATE_VIRTUAL_DISK_PARAMETERS,
+    /// The texts that `parameters` points to.
+    _texts: [Option<Vec<u16>>; 3],
+}
+
+impl CreateParameters {
+    /// Creates the disk, in the background with an `overlapped` that isn't
+    /// null. Both have to stay where they are until that is done.
+    fn create(&self, overlapped: *mut OVERLAPPED, handle: &mut HANDLE) -> WIN32_ERROR {
+        let security = self.security.as_ref();
+        // SAFETY: the strings are NUL-terminated, and every pointer is valid
+        // until the disk is created.
+        unsafe {
             sys::CreateVirtualDisk(
-                &storage,
-                path.as_ptr(),
+                &self.storage,
+                self.path.as_ptr(),
                 sys::VIRTUAL_DISK_ACCESS_NONE,
-                security,
+                security.map_or(core::ptr::null_mut(), SecurityDescriptor::as_ptr),
                 self.flags.bits() as i32,
                 0,
-                &parameters,
-                core::ptr::null(),
-                &mut handle,
+                &self.parameters,
+                overlapped,
+                handle,
             )
-        })?;
-        // SAFETY: the call succeeded, so the handle is valid and owned by us.
-        let handle = unsafe { OwnedHandle::from_raw_handle(handle) };
-        Ok(VirtualDisk { handle })
+        }
     }
 }
 
@@ -854,7 +900,8 @@ impl<'a> AttachOptions<'a> {
         self
     }
 
-    /// Attach only the bytes in `range`, as a disk of that size.
+    /// Attach only the bytes in `range`, as a disk of that size. Windows only
+    /// does it together with [`AttachFlags::NON_PNP`].
     pub fn restricted_range(mut self, range: Range<u64>) -> Self {
         self.range = Some(range);
         self
