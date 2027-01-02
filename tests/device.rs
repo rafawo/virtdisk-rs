@@ -17,6 +17,7 @@ use std::io::Write;
 use std::os::windows::fs::FileExt;
 use std::os::windows::io::{AsHandle, AsRawHandle, BorrowedHandle};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
@@ -332,16 +333,30 @@ fn attaches_one_partition_as_a_volume() {
         disk.gpt_layout().unwrap().partitions.pop().unwrap()
     };
     let range = partition.offset..partition.offset + partition.length;
-    let options = || vhd.attach();
-    for options in [
-        options()
-            .flags(AttachFlags::NON_PNP)
-            .restricted_range(range),
-        options().flags(AttachFlags::NON_PNP | AttachFlags::SINGLE_PARTITION),
+    let options = |flags| vhd.attach().flags(AttachFlags::NON_PNP | flags);
+    let registered = AttachFlags::REGISTER_VOLUME;
+    for (options, is_registered) in [
+        (options(AttachFlags::empty()).restricted_range(range), false),
+        (options(AttachFlags::SINGLE_PARTITION), false),
+        (options(AttachFlags::SINGLE_PARTITION | registered), true),
     ] {
         options.attach().unwrap();
+        let _attached = Attached(&vhd);
         let volume = vhd.physical_path().unwrap();
         println!("volume: {}", volume.display());
+        // It has the same ID if it's one of the system's volumes.
+        let (_, id) = volume.to_str().unwrap().split_once('{').unwrap();
+        let path_of_volume = PathBuf::from(format!(r"\\?\Volume{{{id}\"));
+        let is_found = || all_volumes().unwrap().contains(&path_of_volume);
+        if is_registered {
+            let start = Instant::now();
+            while !is_found() && start.elapsed() < MINUTE {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            let text = std::fs::read_to_string(path_of_volume.join("file.txt"));
+            assert_eq!(text.unwrap(), "x");
+        }
+        assert_eq!(is_found(), is_registered);
         let file = volume.join("file.txt");
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "x");
         let ntfs = Volume::open(&volume).unwrap().ntfs_info().unwrap();
@@ -350,6 +365,7 @@ fn attaches_one_partition_as_a_volume() {
         let backing = backing_virtual_disk(&file).unwrap();
         assert!(backing.is_some_and(|file| same_file(&file, &path)));
         vhd.detach().unwrap();
+        assert!(!is_found());
     }
 }
 
@@ -524,11 +540,29 @@ fn takes_a_disk_offline() {
     let _attached = attach(&vhd);
     let disk = vhd.disk().unwrap();
     // It has no volume yet. Looking for one also takes it offline for a moment.
-    let error = disk.bring_volume_online(Duration::from_secs(3));
-    let error = error.unwrap_err();
-    assert_eq!(error.code(), codes::ERROR_TIMEOUT);
-    assert!(!error.detail().unwrap().contains("offline"), "{error:?}");
-    assert_eq!(disk.attributes().unwrap(), DiskAttributes::empty());
+    let goes_offline = || {
+        let looked = AtomicBool::new(false);
+        let (error, was_offline) = std::thread::scope(|scope| {
+            let watching = scope.spawn(|| {
+                let disk = vhd.disk().unwrap();
+                let is_offline = || disk.attributes().unwrap() == DiskAttributes::OFFLINE;
+                let mut was_offline = false;
+                while !looked.load(Ordering::Relaxed) {
+                    was_offline |= is_offline();
+                }
+                was_offline
+            });
+            let error = disk.bring_volume_online(Duration::from_secs(3));
+            looked.store(true, Ordering::Relaxed);
+            (error.unwrap_err(), watching.join().unwrap())
+        });
+        assert_eq!(error.code(), codes::ERROR_TIMEOUT);
+        assert!(!error.detail().unwrap().contains("offline"), "{error:?}");
+        assert_eq!(disk.attributes().unwrap(), DiskAttributes::empty());
+        was_offline
+    };
+    // On a busy machine, the moment can be too short to see.
+    assert!((0..5).any(|_| goes_offline()));
     let formatted = disk.format("NTFS").unwrap();
     assert_eq!(disk.attributes().unwrap(), DiskAttributes::empty());
 
@@ -658,6 +692,81 @@ fn formats_with_every_file_system() {
         println!("{name}: {ntfs:?}");
         assert_eq!(ntfs.is_ok(), name == "NTFS");
     }
+}
+
+/// What NTFS has turned off on a volume, as `PERSISTENT_VOLUME_STATE_*` flags.
+fn volume_state(volume: &Path) -> u32 {
+    use windows_sys::Win32::System::IO::DeviceIoControl;
+    use windows_sys::Win32::System::Ioctl::{
+        FILE_FS_PERSISTENT_VOLUME_INFORMATION, FSCTL_QUERY_PERSISTENT_VOLUME_STATE,
+    };
+
+    let volume = Volume::open_read_only(volume).unwrap();
+    let mut state = FILE_FS_PERSISTENT_VOLUME_INFORMATION {
+        FlagMask: u32::MAX,
+        Version: 1,
+        ..Default::default()
+    };
+    let size = size_of_val(&state) as u32;
+    let mut returned = 0;
+    // SAFETY: the FSCTL takes this structure and returns one, and a volume's
+    // handle waits for the answer.
+    let ok = unsafe {
+        DeviceIoControl(
+            volume.as_handle().as_raw_handle(),
+            FSCTL_QUERY_PERSISTENT_VOLUME_STATE,
+            (&raw const state).cast(),
+            size,
+            (&raw mut state).cast(),
+            size,
+            &mut returned,
+            core::ptr::null_mut(),
+        )
+    };
+    assert_ne!(ok, 0, "{}", std::io::Error::last_os_error());
+    state.VolumeFlags
+}
+
+/// NTFS has short names and transactions if they're asked for, and only then.
+#[test]
+fn formats_with_short_names_and_transactions() {
+    use windows_sys::Win32::System::Ioctl::PERSISTENT_VOLUME_STATE_TXF_DISABLED;
+
+    if !is_admin() {
+        return;
+    }
+    let scratch = Scratch::new("short-names");
+    for (short_names, transactions) in [(false, false), (true, false), (false, true), (true, true)]
+    {
+        let name = format!("{short_names}-{transactions}.vhdx");
+        let vhd = new_disk(&scratch.path(&name), 256 * MIB);
+        let _attached = attach(&vhd);
+        let options = FormatOptions::new("NTFS")
+            .short_names(short_names)
+            .transactions(transactions);
+        let formatted = vhd.disk().unwrap().format_with(&options).unwrap();
+        let volume = formatted.volume_path;
+        std::fs::write(volume.join("a long name.with a long end"), "x").unwrap();
+        assert_eq!(volume.join("ALONGN~1.WIT").exists(), short_names);
+        let state = volume_state(&volume);
+        println!("{options:?}: {state:#x}");
+        let off = state & PERSISTENT_VOLUME_STATE_TXF_DISABLED != 0;
+        assert_eq!(off, !transactions);
+    }
+}
+
+/// Windows Server 2025 doesn't do this for NTFS on a virtual disk.
+#[test]
+fn formats_without_a_quick_format() {
+    if !is_admin() {
+        return;
+    }
+    let scratch = Scratch::new("full-format");
+    let vhd = new_disk(&scratch.path("disk.vhdx"), 256 * MIB);
+    let _attached = attach(&vhd);
+    let options = FormatOptions::new("FAT32").quick(false);
+    let formatted = vhd.disk().unwrap().format_with(&options).unwrap();
+    assert_eq!(file_system(&formatted.volume_path).0, "FAT32");
 }
 
 /// Whether `done` is true within a few seconds.

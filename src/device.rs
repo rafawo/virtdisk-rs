@@ -25,14 +25,15 @@ use windows_sys::Win32::Storage::FileSystem::{
 };
 use windows_sys::Win32::System::Ioctl::{
     CREATE_DISK, CREATE_DISK_0, CREATE_DISK_GPT, DISK_EXTENT, DISK_GROW_PARTITION,
-    DRIVE_LAYOUT_INFORMATION_EX, FSCTL_DISMOUNT_VOLUME, FSCTL_EXTEND_VOLUME,
-    FSCTL_GET_NTFS_VOLUME_DATA, GET_DISK_ATTRIBUTES, GET_LENGTH_INFORMATION,
-    IOCTL_DISK_CREATE_DISK, IOCTL_DISK_GET_DISK_ATTRIBUTES, IOCTL_DISK_GET_DRIVE_LAYOUT_EX,
-    IOCTL_DISK_GET_LENGTH_INFO, IOCTL_DISK_GROW_PARTITION, IOCTL_DISK_SET_DISK_ATTRIBUTES,
-    IOCTL_DISK_SET_DRIVE_LAYOUT_EX, IOCTL_DISK_UPDATE_PROPERTIES, IOCTL_STORAGE_GET_DEVICE_NUMBER,
-    NTFS_VOLUME_DATA_BUFFER, PARTITION_INFORMATION_EX, PARTITION_INFORMATION_EX_0,
-    PARTITION_INFORMATION_GPT, PARTITION_STYLE_GPT, SET_DISK_ATTRIBUTES, STORAGE_DEVICE_NUMBER,
-    VOLUME_DISK_EXTENTS,
+    DRIVE_LAYOUT_INFORMATION_EX, FILE_FS_PERSISTENT_VOLUME_INFORMATION, FSCTL_DISMOUNT_VOLUME,
+    FSCTL_EXTEND_VOLUME, FSCTL_GET_NTFS_VOLUME_DATA, FSCTL_SET_PERSISTENT_VOLUME_STATE,
+    GET_DISK_ATTRIBUTES, GET_LENGTH_INFORMATION, IOCTL_DISK_CREATE_DISK,
+    IOCTL_DISK_GET_DISK_ATTRIBUTES, IOCTL_DISK_GET_DRIVE_LAYOUT_EX, IOCTL_DISK_GET_LENGTH_INFO,
+    IOCTL_DISK_GROW_PARTITION, IOCTL_DISK_SET_DISK_ATTRIBUTES, IOCTL_DISK_SET_DRIVE_LAYOUT_EX,
+    IOCTL_DISK_UPDATE_PROPERTIES, IOCTL_STORAGE_GET_DEVICE_NUMBER, NTFS_VOLUME_DATA_BUFFER,
+    PARTITION_INFORMATION_EX, PARTITION_INFORMATION_EX_0, PARTITION_INFORMATION_GPT,
+    PARTITION_STYLE_GPT, PERSISTENT_VOLUME_STATE_SHORT_NAME_CREATION_DISABLED, SET_DISK_ATTRIBUTES,
+    STORAGE_DEVICE_NUMBER, VOLUME_DISK_EXTENTS,
 };
 use winerror_rs::{Error, HResult, Result, codes};
 use winutils_rs::guid::Guid;
@@ -226,7 +227,7 @@ impl GptLayout {
 
 impl Disk {
     /// Opens a disk by path: a device path such as `\\.\PhysicalDrive2` or
-    /// `\\?\scsi#disk&..`, for reading and writing.
+    /// `\\?\scsi#disk&..`, for reading and writing. Needs administrator rights.
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
         Self::open_with(path.as_ref(), READ_WRITE)
     }
@@ -738,7 +739,7 @@ impl NtfsInfo {
 
 impl Volume {
     /// Opens a volume for reading and writing. A trailing backslash is
-    /// ignored.
+    /// ignored. Needs administrator rights.
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
         let handle = open_device(path.as_ref(), READ_WRITE, FILE_ATTRIBUTE_NORMAL)?;
         Ok(Self { handle })
@@ -800,6 +801,18 @@ impl Volume {
         let sectors = sectors as i64;
         // SAFETY: the FSCTL takes the new sector count as a 64-bit integer.
         unsafe { ioctl::send(self.raw(), FSCTL_EXTEND_VOLUME, &sectors) }
+    }
+
+    /// Has NTFS give new files a short name (8.3) as well, from now on.
+    pub(crate) fn turn_on_short_names(&self) -> Result<()> {
+        let state = FILE_FS_PERSISTENT_VOLUME_INFORMATION {
+            VolumeFlags: 0,
+            FlagMask: PERSISTENT_VOLUME_STATE_SHORT_NAME_CREATION_DISABLED,
+            Version: 1,
+            Reserved: 0,
+        };
+        // SAFETY: the FSCTL takes this structure.
+        unsafe { ioctl::send(self.raw(), FSCTL_SET_PERSISTENT_VOLUME_STATE, &state) }
     }
 
     /// Whether the volume is online. Windows brings new volumes online by
@@ -1066,12 +1079,13 @@ impl AttachOptions<'_> {
 impl VirtualDisk {
     /// Opens the disk device of this attached virtual disk, or the CD drive of
     /// an ISO image, for reading and writing. [`Disk::open_read_only`] opens the
-    /// one at [`physical_path`](Self::physical_path) without write access.
+    /// one at [`physical_path`](Self::physical_path) without write access. Both
+    /// need administrator rights.
     pub fn disk(&self) -> Result<Disk> {
         Disk::open(self.physical_path()?)
     }
 
-    /// Changes the cache mode of the attached disk.
+    /// Changes the cache mode of the attached disk. Needs administrator rights.
     ///
     /// This uses `IOCTL_STORAGE_SET_SURFACE_CACHE_POLICY`, which Windows
     /// doesn't document.

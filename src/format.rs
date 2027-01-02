@@ -145,14 +145,16 @@ impl FormatOptions {
         self
     }
 
-    /// A quick format, the default, doesn't scan for bad sectors. Without it,
-    /// formatting writes to the whole volume.
+    /// A quick format, the default, doesn't read the whole volume to look for bad
+    /// sectors. A virtual disk has none of its own, and Windows Server 2025 refuses
+    /// to do it for NTFS on one, with `ERROR_INVALID_FUNCTION`.
     pub fn quick(mut self, quick: bool) -> Self {
         self.quick = quick;
         self
     }
 
-    /// Give files short names (8.3) as well. Only for NTFS.
+    /// Give files short names (8.3) as well. Only for NTFS. The computer can have
+    /// them turned off for all volumes (`fsutil 8dot3name`).
     pub fn short_names(mut self, short_names: bool) -> Self {
         self.short_names = short_names;
         self
@@ -407,6 +409,10 @@ fn format(volume_path: &Path, options: &FormatOptions) -> Result<()> {
             )
         };
         match (ended(&reports), online) {
+            // Windows has them off by default, and FormatEx2 no known flag for them.
+            (Ok(()), _) if options.short_names && options.is("NTFS") => {
+                break Volume::open(volume_path).and_then(|volume| volume.turn_on_short_names());
+            }
             (Ok(()), _) => break Ok(()),
             (Err(problem), _) if problem.passing && attempt < options.attempts => {
                 attempt += 1;

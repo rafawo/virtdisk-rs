@@ -21,7 +21,7 @@ pub const VENDOR_MICROSOFT: Guid = Guid::from_u128(0xec984aec_a0f9_47e9_901f_714
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum DiskFormat {
-    /// Let the API decide from the file's extension or contents.
+    /// The one of the file's extension. Windows doesn't look at the contents.
     Detect,
     /// An ISO image, read-only.
     Iso,
@@ -29,7 +29,8 @@ pub enum DiskFormat {
     Vhd,
     /// A VHDX file.
     Vhdx,
-    /// A VHD set (`.vhds`), which tracks VHDX snapshots for shared disks.
+    /// A VHD set, which tracks VHDX snapshots for shared disks. Its file has to
+    /// have the extension `.vhds`.
     VhdSet,
     /// A format this crate doesn't know, by its device ID.
     Other(u32),
@@ -83,13 +84,14 @@ impl DiskFormat {
 pub struct StorageType {
     /// The file format.
     pub format: DiskFormat,
-    /// The vendor; [`VENDOR_MICROSOFT`] for the formats in Windows, nil to
-    /// let the API decide.
+    /// The vendor: [`VENDOR_MICROSOFT`] for the formats in Windows. With any
+    /// other one, or nil, Windows goes by the file's extension, whatever
+    /// [`format`](Self::format) says.
     pub vendor: Guid,
 }
 
 impl StorageType {
-    /// Let the API decide the format and vendor.
+    /// The type that the file's extension stands for.
     pub const DETECT: StorageType = StorageType {
         format: DiskFormat::Detect,
         vendor: Guid::NIL,
