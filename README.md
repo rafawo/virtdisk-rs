@@ -70,7 +70,7 @@ merge.wait()?;
 | `attach(sd, flags, 0, &params, None)` | `attach().flags(..).security_descriptor(..).restricted_range(..).attach()` |
 | `detach(flags, 0)` | `detach()` |
 | `get_physical_path() -> String` | `physical_path() -> PathBuf` |
-| `get_all_attached_virtual_disks()` | `attached_virtual_disks()` |
+| `get_all_attached_physical_paths() -> Vec<String>` | `attached_virtual_disks() -> Vec<PathBuf>` |
 | `get_information(version)` and `GetVirtualDiskInfoWrapper` | `size()`, `identifier()`, `parent_location()`, `provider_subtype()`, `change_tracking()` and the other getters |
 | `set_information(&info)` | `set_parent_path`, `set_identifier`, `set_change_tracking` and the other setters |
 | `get_storage_dependency_information(flags, version)` | `storage_dependencies(handle, DependencyQuery)` |
