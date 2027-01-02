@@ -118,7 +118,7 @@ cargo test
 
 On Windows the tests create real disk files in the temporary folder. The tests that attach, partition or format disks need an elevated prompt and skip themselves otherwise. CI runs all of them on Windows Server 2022 and 2025, and those of `tests/device.rs` once more with automount turned off.
 
-The items whose documentation says "**Not tested**" have no test on Windows.
+The items whose documentation says "**Not tested**" have no test on Windows. For options whose effect doesn't show, such as `OpenFlags::CACHED_IO` and `MirrorFlags::ENABLE_SMB_COMPRESSION`, the tests only know that Windows takes them.
 
 ## Changelog
 
@@ -138,6 +138,7 @@ A rewrite on [windows-sys](https://crates.io/crates/windows-sys) 0.101 with owne
 - `attached_virtual_disks` and `storage_dependencies` are free functions returning owned values.
 - Disk and volume utilities, rewritten from the old `vhdutilities` and `diskutilities` modules: `Disk` (size, number, online and read-only, volumes, reading and writing a GPT layout, partition and format, grow a partition, expand a volume), `Volume` (size, extents, NTFS details, extend, online and offline), `format_volume`, `backing_virtual_disk`, `AttachOptions::cache_mode` and `set_cache_mode`. They work with the right volume on disks that have several, and on ISO images.
 - Relative paths are made absolute before Windows gets them, except for `set_parent_locator` and the files of a VHD set, where Windows needs a path from the disk's folder. A path with a null character is an error instead of a shorter path.
+- What Windows doesn't handle is avoided or an error: a new VHD set always gets a file for its data, an ISO file can't be the source of a new disk or be opened with `AccessMask::METAOPS`, a VHD set isn't opened with `IGNORE_RELATIVE_PARENT_LOCATOR`, and a command for a shared disk has at most 16 bytes.
 - `expand_volume` works with sectors of 4096 bytes, and changes nothing if the volume doesn't have NTFS. An error of `format_volume` says why: the old one was always the same. A label that the file system can't have is an error too, where Windows formats the volume without one.
 - Only the functions that say so bring a disk or volume online. The old `volume_path` always did it.
 - The path of a volume ends with a backslash, and is a `PathBuf`: it's the volume's root folder, whose files can be listed. Without it, it was the volume's device.

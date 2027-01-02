@@ -27,7 +27,7 @@ use crate::flags::{
 };
 use crate::operation::Operation;
 use crate::sys::{check, guid, opt_ptr, split_wide, storage_type, too_small, wide_path};
-use crate::types::StorageType;
+use crate::types::{DiskFormat, StorageType, VENDOR_MICROSOFT};
 
 /// An open virtual disk: a VHD, VHDX, VHD set or ISO file. The handle closes
 /// on drop.
@@ -78,8 +78,8 @@ impl VirtualDisk {
         OpenOptions::new(path.as_ref())
     }
 
-    /// Starts creating a virtual disk. Call [`CreateOptions::create`] to
-    /// create it.
+    /// Starts creating a virtual disk in a new file. Call
+    /// [`CreateOptions::create`] to create it.
     pub fn create(path: impl AsRef<Path>) -> CreateOptions {
         CreateOptions::new(path.as_ref())
     }
@@ -99,6 +99,10 @@ impl VirtualDisk {
 
     /// Detaches the disk from the host. Other programs, and other handles in
     /// this one, lose their access to it and to its volumes.
+    ///
+    /// Mostly that takes less than a second. But if the disk got new partitions
+    /// just before, and the machine is busy, Windows sometimes waits for exactly
+    /// three minutes first.
     pub fn detach(&self) -> Result<()> {
         // SAFETY: the handle is valid for the lifetime of self.
         check(unsafe { sys::DetachVirtualDisk(self.raw(), sys::DETACH_VIRTUAL_DISK_FLAG_NONE, 0) })
@@ -445,6 +449,10 @@ enum ScsiData<'a> {
 const SRB_FLAGS_DATA_IN: u32 = 0x40;
 const SRB_FLAGS_DATA_OUT: u32 = 0x80;
 
+/// The field for the command in the messages of the protocol for shared disks
+/// (`SVHDX_TUNNEL_SCSI_REQUEST` in MS-RSVD).
+const RSVD_CDB_LENGTH: u8 = 16;
+
 impl<'a> RawScsi<'a> {
     /// The command reads from the disk into `buffer`.
     pub fn data_in(mut self, buffer: &'a mut [u8]) -> Self {
@@ -473,7 +481,8 @@ impl<'a> RawScsi<'a> {
     }
 
     /// Send the command over the protocol for shared disks on a file server
-    /// (RSVD), for a handle that was opened that way.
+    /// (RSVD), for a handle that was opened that way. Its command descriptor
+    /// block can have at most 16 bytes then.
     pub fn rsvd_handle(mut self, rsvd_handle: bool) -> Self {
         self.rsvd_handle = rsvd_handle;
         self
@@ -485,6 +494,10 @@ impl<'a> RawScsi<'a> {
         let invalid = |what| Error::with_detail(codes::E_INVALIDARG, what);
         let cdb_length = self.cdb.len().try_into();
         let cdb_length = cdb_length.map_err(|_| invalid("the CDB is too long"))?;
+        // Windows copies a longer one over the end of its memory.
+        if self.rsvd_handle && cdb_length > RSVD_CDB_LENGTH {
+            return Err(invalid("the CDB is too long for a shared disk"));
+        }
         let sense_length = self.sense.len().try_into();
         let sense_length = sense_length.map_err(|_| invalid("the sense buffer is too long"))?;
         if self.srb_flags & (SRB_FLAGS_DATA_IN | SRB_FLAGS_DATA_OUT) != 0 {
@@ -587,7 +600,8 @@ impl OpenOptions {
         }
     }
 
-    /// The disk's storage type. Without it the API works it out.
+    /// The disk's storage type. Without it, Windows goes by the file's extension,
+    /// and fails with `ERROR_VIRTDISK_PROVIDER_NOT_FOUND` if it doesn't know that.
     pub fn storage_type(mut self, storage: StorageType) -> Self {
         self.storage = Some(storage);
         self
@@ -627,7 +641,8 @@ impl OpenOptions {
         self
     }
 
-    /// Open with the older parameters and this access mask.
+    /// Open with the older parameters and this access mask. An ISO file takes
+    /// only the flags in [`AccessMask::READ`].
     pub fn access(mut self, access: AccessMask) -> Self {
         self.access = Some(access);
         self
@@ -643,7 +658,14 @@ impl OpenOptions {
     /// Opens the disk.
     pub fn open(&self) -> Result<VirtualDisk> {
         let path = wide_path(&self.path)?;
-        let storage = storage_type(self.storage.unwrap_or_default());
+        let storage = self.storage.unwrap_or_default();
+        // Only a VHD set has snapshots.
+        let format = match self.snapshot_id {
+            Some(_) => DiskFormat::VhdSet,
+            None => format_of(storage, &path),
+        };
+        check_locators(self.flags, format)?;
+        let storage = storage_type(storage);
         let newer = self.read_only
             || self.info_only
             || self.resiliency_guid.is_some()
@@ -657,11 +679,19 @@ impl OpenOptions {
         }
         let mut parameters = sys::OPEN_VIRTUAL_DISK_PARAMETERS::default();
         let access = if older {
+            let access = self.access.unwrap_or(AccessMask::ALL);
+            // Windows refuses the other flags to write, but not this one.
+            if format == DiskFormat::Iso && access.contains(AccessMask::METAOPS) {
+                return Err(Error::with_detail(
+                    codes::E_INVALIDARG,
+                    "an ISO file is read-only",
+                ));
+            }
             parameters.Version = sys::OPEN_VIRTUAL_DISK_VERSION_1;
             parameters.Anonymous.Version1.RWDepth = self
                 .rw_depth
                 .unwrap_or(sys::OPEN_VIRTUAL_DISK_RW_DEPTH_DEFAULT);
-            self.access.unwrap_or(AccessMask::ALL).bits() as i32
+            access.bits() as i32
         } else {
             parameters.Version = if self.snapshot_id.is_some() {
                 sys::OPEN_VIRTUAL_DISK_VERSION_3
@@ -701,6 +731,9 @@ impl OpenOptions {
 /// (a differencing disk) or a [`source`](Self::source) to copy. The format
 /// follows the file's extension unless [`storage_type`](Self::storage_type)
 /// says otherwise.
+///
+/// A VHD set (`.vhds`) keeps its data in a file next to it, whose name is made
+/// up, and which is created as well.
 #[derive(Clone, Debug)]
 #[must_use = "nothing is created until `create` is called"]
 pub struct CreateOptions {
@@ -795,6 +828,8 @@ impl CreateOptions {
     /// Makes a differencing disk over the virtual disk file `parent`, which must
     /// not change any more: not even attaching it with write access is safe for
     /// the disks over it.
+    ///
+    /// Not for VHD sets: Windows creates one, which then can't be opened.
     pub fn parent(mut self, parent: impl AsRef<Path>) -> Self {
         self.parent = Some((parent.as_ref().to_owned(), None));
         self
@@ -809,6 +844,9 @@ impl CreateOptions {
     /// Fills the new disk with a copy of `source`: a virtual disk file, or a
     /// physical disk such as `\\.\PhysicalDrive1`, which should be created with
     /// [`CreateFlags::PREVENT_WRITES_TO_SOURCE_DISK`].
+    ///
+    /// An ISO file can't be the source, as Windows doesn't handle that: this fails
+    /// with `ERROR_NOT_SUPPORTED`.
     pub fn source(mut self, source: impl AsRef<Path>) -> Self {
         self.source = Some((source.as_ref().to_owned(), None));
         self
@@ -855,13 +893,17 @@ impl CreateOptions {
         self
     }
 
-    /// The address abstraction type of a persistent memory disk.
+    /// The address abstraction type of a persistent memory disk, such as
+    /// `18633bfc-1735-4217-8ac9-17239282d3f8` for the block translation table
+    /// (BTT). Nothing of it shows in the disk afterwards.
     pub fn pmem_address_abstraction(mut self, abstraction: Guid) -> Self {
         self.pmem_address_abstraction = Some(abstraction);
         self
     }
 
-    /// The data alignment in bytes; 0 picks the default.
+    /// The data alignment in bytes; 0 picks the default. The only other one that
+    /// Windows Server 2022 and 2025 take is 1 GiB, and only for dynamic VHDX
+    /// files. It doesn't change where in the file the data is.
     pub fn data_alignment(mut self, bytes: u64) -> Self {
         self.data_alignment = bytes;
         self
@@ -874,6 +916,9 @@ impl CreateOptions {
     }
 
     /// Creates the disk and returns it open.
+    ///
+    /// Fails with `ERROR_FILE_EXISTS` if there is a file already, which isn't
+    /// touched.
     pub fn create(&self) -> Result<VirtualDisk> {
         let mut handle: HANDLE = core::ptr::null_mut();
         check(
@@ -894,8 +939,18 @@ impl CreateOptions {
     }
 
     fn parameters(&self) -> Result<CreateParameters> {
+        let path = wide_path(&self.path)?;
         let storage = self.storage;
         let storage = storage.unwrap_or_else(|| StorageType::for_path(&self.path));
+        let format = format_of(storage, &path);
+        check_locators(self.open_flags, format)?;
+        let mut flags = self.flags;
+        // Without any file for the data, Windows writes past the end of its memory.
+        let with_data =
+            CreateFlags::CREATE_BACKING_STORAGE | CreateFlags::VHD_SET_USE_ORIGINAL_BACKING_STORAGE;
+        if format == DiskFormat::VhdSet && !flags.intersects(with_data) {
+            flags |= CreateFlags::CREATE_BACKING_STORAGE;
+        }
         let wide = |side: &Option<(PathBuf, Option<StorageType>)>| {
             side.as_ref().map(|(path, _)| wide_path(path)).transpose()
         };
@@ -903,7 +958,6 @@ impl CreateOptions {
             let storage = side.as_ref().and_then(|(_, storage)| *storage);
             storage_type(storage.unwrap_or_default())
         };
-        let mut flags = self.flags;
         let source_limit = match &self.source_limit {
             None => None,
             Some(SourceLimit::ChangesSince(id)) => {
@@ -916,6 +970,15 @@ impl CreateOptions {
             }
         };
         let texts = [wide(&self.parent)?, wide(&self.source)?, source_limit];
+        if let (Some((_, storage)), Some(path)) = (&self.source, &texts[1]) {
+            // Windows doesn't handle it on any version.
+            if format_of(storage.unwrap_or_default(), path) == DiskFormat::Iso {
+                return Err(Error::with_detail(
+                    codes::ERROR_NOT_SUPPORTED,
+                    "an ISO file can't be the source",
+                ));
+            }
+        }
 
         let mut parameters = sys::CREATE_VIRTUAL_DISK_PARAMETERS {
             Version: if self.pmem_address_abstraction.is_some() || self.data_alignment != 0 {
@@ -948,13 +1011,37 @@ impl CreateOptions {
         };
         Ok(CreateParameters {
             storage: storage_type(storage),
-            path: wide_path(&self.path)?,
+            path,
             security: self.security.clone(),
             flags,
             parameters,
             _texts: texts,
         })
     }
+}
+
+/// The format that Windows goes by if it gets this type and this path, whose
+/// extension counts if the type has no format, or one of another vendor.
+fn format_of(storage: StorageType, path: &[u16]) -> DiskFormat {
+    let id = storage.format.device_id();
+    if id == DiskFormat::Detect.device_id() || storage.vendor != VENDOR_MICROSOFT {
+        DiskFormat::from_extension(Path::new(&wide::os_from_wide(path)))
+    } else {
+        DiskFormat::from_device_id(id)
+    }
+}
+
+/// Refuses to open a VHD set without the relative paths in it, as there are no
+/// others, and Windows doesn't say so.
+fn check_locators(flags: OpenFlags, format: DiskFormat) -> Result<()> {
+    let ignored = flags.contains(OpenFlags::IGNORE_RELATIVE_PARENT_LOCATOR);
+    if ignored && format == DiskFormat::VhdSet {
+        return Err(Error::with_detail(
+            codes::E_INVALIDARG,
+            "a VHD set has only relative paths",
+        ));
+    }
+    Ok(())
 }
 
 /// What a source is copied down to.

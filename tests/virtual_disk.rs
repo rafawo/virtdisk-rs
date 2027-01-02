@@ -15,17 +15,20 @@ mod common;
 
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::ops::Range;
+use std::os::windows::fs::MetadataExt;
 use std::os::windows::io::AsHandle;
 use std::path::{Component, Path, PathBuf};
+use std::process::Command;
 use std::time::Duration;
 
-use common::{CompletionPort, MIB, Scratch, is_admin, is_attached, same_file};
+use common::{Attached, CompletionPort, MIB, Scratch, is_admin, is_attached, same_file};
 use virtdisk_rs::{
     AccessMask, ApplySnapshotFlags, AttachFlags, CompactFlags, CreateFlags, DeleteSnapshotFlags,
-    DependencyQuery, DiskAttributes, DiskFormat, ExpandFlags, ForkFlags, Guid, Merge, MirrorFlags,
-    ModifyVhdSetFlags, OpenFlags, Operation, Partition, ProviderSubtype, ResizeFlags,
+    DependencyQuery, DiskAttributes, DiskFormat, ExpandFlags, ForkFlags, Guid, HResult, Merge,
+    MirrorFlags, ModifyVhdSetFlags, OpenFlags, Operation, Partition, ProviderSubtype, ResizeFlags,
     SecurityDescriptor, StorageType, TakeSnapshotFlags, VirtualDisk, codes, storage_dependencies,
 };
+use windows_sys::Win32::Foundation::ERROR_FILE_ENCRYPTED;
 use winutils_rs::sync::{Event, Wait};
 
 fn dynamic_vhdx(path: &Path, size: u64) -> VirtualDisk {
@@ -74,6 +77,17 @@ fn filled_with<const N: usize>(disk: &VirtualDisk, offsets: [u64; N]) -> [u8; N]
         }
     });
     bytes
+}
+
+/// Runs a program of Windows.
+fn run(program: &str, arguments: &[&str]) {
+    let output = Command::new(program).args(arguments).output().unwrap();
+    println!(
+        "{program} {arguments:?}: {} {}",
+        output.status,
+        String::from_utf8_lossy(&output.stdout)
+    );
+    assert!(output.status.success());
 }
 
 /// Waits until a mirror or a fork has copied everything.
@@ -132,6 +146,18 @@ fn create_and_query_a_dynamic_vhdx() {
 }
 
 #[test]
+fn an_existing_file_stays() {
+    let scratch = Scratch::new("exists");
+    for name in ["disk.vhd", "disk.vhdx", "disk.vhds"] {
+        let path = scratch.path(name);
+        std::fs::write(&path, name).unwrap();
+        let error = VirtualDisk::create(&path).size(8 * MIB).create();
+        assert_eq!(error.unwrap_err().code(), codes::ERROR_FILE_EXISTS);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), name);
+    }
+}
+
+#[test]
 fn opening_a_missing_file_fails() {
     let error = VirtualDisk::open(r"C:\does\not\exist.vhdx")
         .open()
@@ -140,6 +166,51 @@ fn opening_a_missing_file_fails() {
         error.code() == codes::ERROR_FILE_NOT_FOUND || error.code() == codes::ERROR_PATH_NOT_FOUND,
         "{error:?}"
     );
+}
+
+/// Windows never looks into a file to find out its format.
+#[test]
+fn the_extension_says_the_format() {
+    let scratch = Scratch::new("extension");
+    let path = scratch.path("disk.vhdx");
+    drop(dynamic_vhdx(&path, 32 * MIB));
+    let other = scratch.path("disk.img");
+    std::fs::copy(&path, &other).unwrap();
+    let wrong = scratch.path("disk.vhd");
+    std::fs::copy(&path, &wrong).unwrap();
+
+    let vhdx = StorageType::microsoft(DiskFormat::Vhdx);
+    // Of a vendor that Windows doesn't know.
+    let nobodys = StorageType {
+        format: DiskFormat::Vhd,
+        vendor: Guid::NIL,
+    };
+    let unknown = codes::ERROR_VIRTDISK_PROVIDER_NOT_FOUND;
+    for (path, storage, error) in [
+        (&path, StorageType::DETECT, None),
+        (&path, nobodys, None),
+        (&other, StorageType::DETECT, Some(unknown)),
+        (&other, nobodys, Some(unknown)),
+        (&other, vhdx, None),
+        (&wrong, StorageType::DETECT, Some(codes::ERROR_FILE_CORRUPT)),
+        (&wrong, vhdx, None),
+    ] {
+        let opened = VirtualDisk::open(path).storage_type(storage).open();
+        println!(
+            "{} as {storage:?}: {:?}",
+            path.display(),
+            opened.as_ref().err()
+        );
+        match (opened, error) {
+            (Ok(disk), None) => assert_eq!(disk.storage_type().unwrap(), vhdx),
+            (Err(error), Some(code)) => assert_eq!(error.code(), code, "{error:?}"),
+            (opened, _) => panic!("{opened:?}"),
+        }
+    }
+    let set = StorageType::microsoft(DiskFormat::VhdSet);
+    let error = VirtualDisk::create(scratch.path("set.img")).storage_type(set);
+    let error = error.size(32 * MIB).create().unwrap_err();
+    assert_eq!(error.code(), codes::E_INVALIDARG, "{error:?}");
 }
 
 #[test]
@@ -384,10 +455,13 @@ fn a_chain_of_disks_moves() {
     let parent = parent_of(&child);
     assert!(same_file(&parent, &moved.join("base.vhdx")));
     drop(child);
-
-    // Only the parent moves, and its children have to be told.
+    // The absolute path is still the old one.
     let open = |flags| VirtualDisk::open(moved.join("child.vhdx")).flags(flags);
     let missing = codes::ERROR_VHD_PARENT_VHD_NOT_FOUND;
+    let error = open(OpenFlags::IGNORE_RELATIVE_PARENT_LOCATOR).open();
+    assert_eq!(error.unwrap_err().code(), missing);
+
+    // Only the parent moves, and its children have to be told.
     let move_parent = |from: &str, to: &str, missing| {
         let to = moved.join(to);
         std::fs::rename(moved.join(from), &to).unwrap();
@@ -437,6 +511,76 @@ fn a_chain_of_disks_moves() {
         child.attach().flags(flags).attach().unwrap();
         assert_eq!(child.disk().unwrap().length().unwrap(), 64 * MIB);
     }
+}
+
+#[test]
+fn what_a_child_gets_from_its_parent() {
+    let scratch = Scratch::new("inherited");
+    let base = scratch.path("base.vhdx");
+    let item = Guid::from_u128(1);
+    let disk = dynamic_vhdx(&base, 64 * MIB);
+    disk.set_metadata(item, b"x").unwrap();
+    disk.set_change_tracking(true).unwrap();
+    let id = disk.change_tracking().unwrap().most_recent_id;
+    drop(disk);
+    for (name, flags, has_metadata, tracks) in [
+        ("default", CreateFlags::empty(), true, false),
+        (
+            "stand-in",
+            CreateFlags::DO_NOT_COPY_METADATA_FROM_PARENT,
+            false,
+            false,
+        ),
+        (
+            "tracking",
+            CreateFlags::PRESERVE_PARENT_CHANGE_TRACKING_STATE,
+            true,
+            true,
+        ),
+    ] {
+        let path = scratch.path(&format!("{name}.vhdx"));
+        let options = VirtualDisk::create(&path).parent(&base).flags(flags);
+        let child = options.create().unwrap();
+        let items = child.metadata_items().unwrap();
+        assert_eq!(items.contains(&item), has_metadata, "{name}");
+        assert_eq!(child.change_tracking().unwrap().enabled, tracks, "{name}");
+        // It knows what changed since an ID of the parent's.
+        let changes = child.query_changes(&id, 0..64 * MIB);
+        assert_eq!(changes.ok(), tracks.then(Vec::new), "{name}");
+    }
+}
+
+/// Windows doesn't have this in its own disks, where it's 0 for a parent that is
+/// a VHD of its own.
+#[test]
+fn a_child_has_the_time_stamp_of_its_parent() {
+    let scratch = Scratch::new("stamp");
+    let (base, path) = (scratch.path("base.vhd"), scratch.path("child.vhd"));
+    drop(VirtualDisk::create(&base).size(64 * MIB).create().unwrap());
+    let child = VirtualDisk::create(&path).parent(&base).create().unwrap();
+    println!("a new one: {}", child.parent_timestamp().unwrap());
+    drop(child);
+
+    // The header of a dynamic disk comes behind the copy of the footer. Its
+    // numbers are big-endian.
+    let mut file = std::fs::File::options()
+        .read(true)
+        .write(true)
+        .open(&path)
+        .unwrap();
+    let mut header = [0; 1024];
+    file.seek(SeekFrom::Start(512)).unwrap();
+    file.read_exact(&mut header).unwrap();
+    assert_eq!(&header[..8], b"cxsparse");
+    header[56..60].copy_from_slice(&0x1234_5678u32.to_be_bytes());
+    header[36..40].fill(0);
+    let sum: u32 = header.iter().copied().map(u32::from).sum();
+    header[36..40].copy_from_slice(&(!sum).to_be_bytes());
+    file.seek(SeekFrom::Start(512)).unwrap();
+    file.write_all(&header).unwrap();
+    drop(file);
+    let child = VirtualDisk::open(&path).open().unwrap();
+    assert_eq!(child.parent_timestamp().unwrap(), 0x1234_5678);
 }
 
 #[test]
@@ -508,6 +652,181 @@ fn sector_sizes_of_a_disk() {
 }
 
 #[test]
+fn aligns_the_data_of_a_disk() {
+    let scratch = Scratch::new("alignment");
+    let create = |name: &str, flags, bytes| {
+        let options = VirtualDisk::create(scratch.path(name)).size(64 * MIB);
+        options.flags(flags).data_alignment(bytes).create()
+    };
+    let fixed = CreateFlags::FULL_PHYSICAL_ALLOCATION;
+    create("dynamic.vhdx", CreateFlags::empty(), 1024 * MIB).unwrap();
+    for (name, flags, bytes) in [
+        ("other.vhdx", CreateFlags::empty(), 2 * MIB),
+        ("old.vhd", CreateFlags::empty(), 1024 * MIB),
+        ("fixed.vhdx", fixed, 1024 * MIB),
+    ] {
+        let error = create(name, flags, bytes).unwrap_err();
+        println!("{name}: {error:?}");
+    }
+}
+
+#[test]
+fn creates_disks_for_persistent_memory() {
+    let scratch = Scratch::new("pmem");
+    let create = |name: &str, flags| {
+        let options = VirtualDisk::create(scratch.path(name)).size(64 * MIB);
+        options.flags(flags | CreateFlags::PMEM_COMPATIBLE)
+    };
+    let fixed = CreateFlags::FULL_PHYSICAL_ALLOCATION;
+    let disk = create("disk.vhdx", fixed).create().unwrap();
+    assert_eq!(disk.size().unwrap().sector_size, 4096);
+    // The block translation table.
+    let table = Guid::from_u128(0x1863_3bfc_1735_4217_8ac9_1723_9282_d3f8);
+    let options = create("table.vhdx", fixed).pmem_address_abstraction(table);
+    options.create().unwrap();
+    for (name, flags) in [("dynamic.vhdx", CreateFlags::empty()), ("disk.vhd", fixed)] {
+        let error = create(name, flags).create().unwrap_err();
+        assert_eq!(error.code(), codes::ERROR_INVALID_PARAMETER, "{name}");
+    }
+}
+
+#[test]
+fn opens_files_that_ntfs_changes() {
+    let scratch = Scratch::new("attributes");
+    let path = scratch.path("disk.vhdx");
+    let file = path.to_str().unwrap();
+    drop(dynamic_vhdx(&path, 64 * MIB));
+    let open = |flags| {
+        let disk = VirtualDisk::open(&path).flags(flags).open();
+        disk.map(drop).map_err(|error| error.code())
+    };
+    for (flag, program, on, off) in [
+        (
+            OpenFlags::SUPPORT_COMPRESSED_VOLUMES,
+            "compact.exe",
+            &["/c", file][..],
+            &["/u", file][..],
+        ),
+        (
+            OpenFlags::SUPPORT_SPARSE_FILES_ANY_FS,
+            "fsutil.exe",
+            &["sparse", "setflag", file, "1"],
+            &["sparse", "setflag", file, "0"],
+        ),
+        (
+            OpenFlags::SUPPORT_ENCRYPTED_FILES,
+            "cipher.exe",
+            &["/e", "/a", file],
+            &["/d", "/a", file],
+        ),
+    ] {
+        let can = open(flag);
+        if can.is_err() {
+            // Windows Server 2022.
+            assert_eq!(flag, OpenFlags::SUPPORT_ENCRYPTED_FILES);
+            assert_eq!(can, Err(codes::ERROR_INVALID_PARAMETER));
+            continue;
+        }
+        run(program, on);
+        let refused = match flag {
+            OpenFlags::SUPPORT_ENCRYPTED_FILES => HResult::from_win32(ERROR_FILE_ENCRYPTED),
+            _ => codes::ERROR_VIRTUAL_DISK_LIMITATION,
+        };
+        assert_eq!(open(OpenFlags::empty()), Err(refused), "{flag:?}");
+        assert_eq!(open(flag), Ok(()), "{flag:?}");
+        let about = VirtualDisk::open(&path).info_only(true).open().unwrap();
+        assert_eq!(about.size().unwrap().virtual_size, 64 * MIB);
+        drop(about);
+        run(program, off);
+        assert_eq!(open(OpenFlags::empty()), Ok(()), "{flag:?}");
+    }
+}
+
+#[test]
+fn creates_compressed_and_sparse_files() {
+    const SPARSE: u32 = 0x200;
+    const COMPRESSED: u32 = 0x800;
+
+    let scratch = Scratch::new("compressed");
+    let fixed = CreateFlags::FULL_PHYSICAL_ALLOCATION;
+    let sparse = CreateFlags::SPARSE_FILE | CreateFlags::SUPPORT_SPARSE_FILES_ANY_FS;
+    let create = |name: &str, flags| {
+        let path = scratch.path(name);
+        let disk = VirtualDisk::create(&path).size(64 * MIB).flags(flags);
+        disk.create()?;
+        let attributes = std::fs::metadata(path).unwrap().file_attributes();
+        Ok::<_, virtdisk_rs::Error>(attributes & (SPARSE | COMPRESSED))
+    };
+    run("compact.exe", &["/c", scratch.0.to_str().unwrap()]);
+    let compressed = CreateFlags::SUPPORT_COMPRESSED_VOLUMES;
+    assert_eq!(create("plain.vhdx", CreateFlags::empty()).unwrap(), 0);
+    assert_eq!(create("small.vhdx", compressed).unwrap(), COMPRESSED);
+    run("compact.exe", &["/u", scratch.0.to_str().unwrap()]);
+
+    let error = create("refused.vhd", fixed | CreateFlags::SPARSE_FILE).unwrap_err();
+    assert_eq!(error.code(), codes::ERROR_VIRTUAL_DISK_LIMITATION);
+    assert_eq!(create("sparse.vhd", fixed | sparse).unwrap(), SPARSE);
+    assert_eq!(create("sparse.vhdx", sparse).unwrap(), SPARSE);
+    for name in ["sparse.vhd", "sparse.vhdx"] {
+        let open = VirtualDisk::open(scratch.path(name));
+        open.open().unwrap_err();
+        let open = open.flags(OpenFlags::SUPPORT_SPARSE_FILES_ANY_FS);
+        assert_eq!(open.open().unwrap().size().unwrap().virtual_size, 64 * MIB);
+    }
+}
+
+/// What they change doesn't show.
+#[test]
+fn takes_options_without_a_visible_effect() {
+    let scratch = Scratch::new("options");
+    let (parent, child) = (scratch.path("parent.vhdx"), scratch.path("child.vhdx"));
+    drop(dynamic_vhdx(&parent, 64 * MIB));
+    drop(
+        VirtualDisk::create(&child)
+            .parent(&parent)
+            .create()
+            .unwrap(),
+    );
+    let open = |path: &Path, flags| VirtualDisk::open(path).flags(flags).open();
+    for flags in [OpenFlags::CACHED_IO, OpenFlags::PARENT_CACHED_IO] {
+        let disk = open(&child, flags).unwrap();
+        assert_eq!(disk.size().unwrap().virtual_size, 64 * MIB);
+    }
+    let blank = scratch.path("blank.vhdx");
+    std::fs::write(&blank, "").unwrap();
+    println!("{:?}", open(&blank, OpenFlags::empty()).unwrap_err());
+    open(&blank, OpenFlags::BLANK_FILE).unwrap();
+    for (name, flags) in [
+        ("activation.vhdx", MirrorFlags::SKIP_MIRROR_ACTIVATION),
+        ("compression.vhdx", MirrorFlags::ENABLE_SMB_COMPRESSION),
+        ("migration.vhdx", MirrorFlags::IS_LIVE_MIGRATION),
+    ] {
+        let disk = VirtualDisk::open(&parent).open().unwrap();
+        let copy = scratch.path(name);
+        let mut operation = disk.mirror(&copy, flags).unwrap();
+        wait_for_copy(&mut operation);
+        disk.break_mirror().unwrap();
+        operation.wait().unwrap();
+        drop(disk);
+        let copy = VirtualDisk::open(&copy).open().unwrap();
+        assert_eq!(copy.size().unwrap().virtual_size, 64 * MIB);
+    }
+    if !is_admin() {
+        return;
+    }
+    let disk = VirtualDisk::open(&child).open().unwrap();
+    for flags in [
+        AttachFlags::BYPASS_DEFAULT_ENCRYPTION_POLICY,
+        AttachFlags::NO_SECURITY_DESCRIPTOR,
+    ] {
+        let flags = flags | AttachFlags::NO_DRIVE_LETTER;
+        disk.attach().flags(flags).attach().unwrap();
+        assert!(is_attached(&child));
+        disk.detach().unwrap();
+    }
+}
+
+#[test]
 fn a_new_file_gets_its_security() {
     let scratch = Scratch::new("security");
     let path = scratch.path("disk.vhdx");
@@ -516,7 +835,7 @@ fn a_new_file_gets_its_security() {
     let security = SecurityDescriptor::from_sddl(sddl).unwrap();
     let options = VirtualDisk::create(&path).size(64 * MIB);
     drop(options.security_descriptor(&security).create().unwrap());
-    let command = std::process::Command::new("icacls").arg(&path).output();
+    let command = Command::new("icacls").arg(&path).output();
     let list = String::from_utf8_lossy(&command.unwrap().stdout).into_owned();
     println!("{list}");
     assert!(list.contains("S-1-5-21-1-2-3-4"));
@@ -587,6 +906,42 @@ fn change_tracking_reports_ranges() {
     assert!(!disk.change_tracking().unwrap().enabled);
 }
 
+/// One call of Windows gets at most 256 of them.
+#[test]
+fn change_tracking_reports_many_ranges() {
+    const COUNT: u64 = 300;
+    const STEP: u64 = 4 * MIB;
+    const WRITTEN: u64 = 64 * 1024;
+
+    if !is_admin() {
+        return;
+    }
+    let scratch = Scratch::new("rct-many");
+    let disk = dynamic_vhdx(&scratch.path("disk.vhdx"), COUNT * STEP);
+    disk.set_change_tracking(true).unwrap();
+    let id = disk.change_tracking().unwrap().most_recent_id;
+    with_device(&disk, |device| {
+        for start in (0..COUNT).map(|number| number * STEP) {
+            device.seek(SeekFrom::Start(start)).unwrap();
+            device.write_all(&[7; WRITTEN as usize]).unwrap();
+        }
+        device.sync_all().unwrap();
+    });
+    let changes = disk.query_changes(&id, 0..COUNT * STEP).unwrap();
+    println!("{} changes: {:?}", changes.len(), &changes[..3]);
+    assert!(changes.windows(2).all(|pair| pair[0].end < pair[1].start));
+    for start in (0..COUNT).map(|number| number * STEP) {
+        assert!(covers(&changes, start..start + WRITTEN), "{changes:?}");
+        let unchanged = start + 2 * MIB;
+        assert!(!covers(&changes, unchanged..unchanged + 1), "{changes:?}");
+    }
+    // The same in two parts, the first of which has 270 of them.
+    let middle = 270 * STEP;
+    let mut parts = disk.query_changes(&id, 0..middle).unwrap();
+    parts.extend(disk.query_changes(&id, middle..COUNT * STEP).unwrap());
+    assert_eq!(parts, changes);
+}
+
 #[test]
 fn dynamic_disk_compacts() {
     if !is_admin() {
@@ -606,8 +961,21 @@ fn dynamic_disk_compacts() {
     operation.wait().unwrap();
     println!("without a scan: {}", length());
     assert!(length() >= full);
+    // The block isn't the last one in the file, so others would have to move.
+    disk.compact(CompactFlags::NO_BLOCK_MOVES).unwrap();
+    println!("without moves: {}", length());
+    assert!(length() >= full);
     disk.compact(CompactFlags::empty()).unwrap();
-    println!("with one: {}", length());
+    println!("with both: {}", length());
+    assert!(length() < full);
+    assert_eq!(filled_with(&disk, [100 * MIB, 200 * MIB]), [0, 7]);
+
+    // And now it is the last one.
+    fill(&disk, 100 * MIB, 7);
+    fill(&disk, 100 * MIB, 0);
+    let full = length();
+    disk.compact(CompactFlags::NO_BLOCK_MOVES).unwrap();
+    println!("without moves, from {full}: {}", length());
     assert!(length() < full);
     assert_eq!(filled_with(&disk, [100 * MIB, 200 * MIB]), [0, 7]);
 }
@@ -663,6 +1031,21 @@ fn attach_and_detach() {
     println!("INQUIRY: {inquiry:?}, {data:?}");
     let both_ways = disk.raw_scsi(&[0]).srb_flags(0x40).send().unwrap_err();
     assert_eq!(both_ways.code(), codes::E_INVALIDARG);
+    // The protocol for shared disks has 16 bytes for a command.
+    let send = |length: usize, shared: bool| {
+        let error = disk
+            .raw_scsi(&vec![0; length])
+            .rsvd_handle(shared)
+            .send()
+            .unwrap_err();
+        println!("{length} bytes, {shared}: {error:?}");
+        error.code() != codes::E_INVALIDARG
+    };
+    assert!(send(16, true));
+    assert!(!send(17, true));
+    assert!(!send(255, true));
+    assert!(send(255, false));
+    assert!(!send(256, false));
 
     // A handle to the device doesn't keep the disk.
     disk.detach().unwrap();
@@ -701,6 +1084,58 @@ fn a_disk_stays_attached_as_long_as_its_handles() {
     println!("attached as {:?}", disk.physical_path());
     disk.detach().unwrap();
     assert!(!is_attached(&path));
+}
+
+#[test]
+fn a_disk_for_others_is_not_for_the_host() {
+    if !is_admin() {
+        return;
+    }
+    let scratch = Scratch::new("no-local-host");
+    let path = scratch.path("disk.vhdx");
+    let disk = dynamic_vhdx(&path, 64 * MIB);
+    let options = disk.attach().flags(AttachFlags::NO_LOCAL_HOST);
+    options.attach().unwrap();
+    assert!(!is_attached(&path));
+    println!("{:?}", disk.physical_path().unwrap_err());
+    // It is attached all the same.
+    options.attach().unwrap_err();
+    disk.detach().unwrap();
+    options.attach().unwrap();
+}
+
+/// Windows Server 2022 can't do that.
+#[test]
+fn a_disk_is_attached_again_at_boot() {
+    if !is_admin() {
+        return;
+    }
+    let scratch = Scratch::new("at-boot");
+    let path = scratch.path("disk.vhdx");
+    let disk = dynamic_vhdx(&path, 64 * MIB);
+    let attach = |flags| {
+        let flags = flags | AttachFlags::AT_BOOT | AttachFlags::NO_DRIVE_LETTER;
+        disk.attach().flags(flags).attach()
+    };
+    let error = attach(AttachFlags::empty()).unwrap_err();
+    assert_eq!(error.code(), codes::ERROR_INVALID_PARAMETER, "{error:?}");
+    // Where Windows writes down what to attach.
+    let is_noted = || {
+        let key = r"HKLM\SYSTEM\CurrentControlSet\Control\AutoAttachVirtualDisks";
+        let query = Command::new("reg").args(["query", key, "/s"]).output();
+        let found = String::from_utf8_lossy(&query.unwrap().stdout).into_owned();
+        println!("{found}");
+        found.contains(&format!("virtdisk-rs-at-boot-{}", std::process::id()))
+    };
+    match attach(AttachFlags::PERMANENT_LIFETIME) {
+        Ok(()) => {
+            let _attached = Attached(&disk);
+            assert!(is_noted());
+            disk.detach().unwrap();
+            assert!(!is_noted());
+        }
+        Err(error) => assert_eq!(error.code(), codes::ERROR_INVALID_PARAMETER, "{error:?}"),
+    }
 }
 
 #[test]
@@ -764,6 +1199,62 @@ fn iso_images_attach_read_only() {
     disc.detach().unwrap();
 }
 
+/// Whatever says that it is one.
+#[test]
+fn an_iso_file_is_read_only() {
+    let scratch = Scratch::new("iso-access");
+    let disc = scratch.path("disc.iso");
+    std::fs::write(&disc, common::iso_image("FILE.TXT", b"x")).unwrap();
+    let other = scratch.path("disc.bin");
+    std::fs::copy(&disc, &other).unwrap();
+    let iso = StorageType::microsoft(DiskFormat::Iso);
+    for open in [
+        VirtualDisk::open(&disc),
+        VirtualDisk::open(&disc).storage_type(iso),
+        VirtualDisk::open(&other).storage_type(iso),
+    ] {
+        for access in [
+            AccessMask::METAOPS,
+            AccessMask::METAOPS | AccessMask::READ,
+            AccessMask::WRITABLE,
+            AccessMask::ALL,
+            AccessMask::ATTACH_RW,
+            AccessMask::CREATE,
+        ] {
+            let error = open.clone().access(access).open().unwrap_err();
+            assert_eq!(error.code(), codes::E_INVALIDARG, "{access:?}");
+        }
+        let error = open.clone().rw_depth(1).open().unwrap_err();
+        assert_eq!(error.code(), codes::E_INVALIDARG);
+        let size = open.access(AccessMask::READ).open().unwrap().size();
+        assert_eq!(size.unwrap().virtual_size, 64 * 2048);
+    }
+}
+
+/// Windows doesn't copy from one.
+#[test]
+fn an_iso_file_is_no_source() {
+    let scratch = Scratch::new("iso-source");
+    let disc = scratch.path("disc.iso");
+    std::fs::write(&disc, common::iso_image("FILE.TXT", b"x")).unwrap();
+    let other = scratch.path("disc.bin");
+    std::fs::copy(&disc, &other).unwrap();
+    let iso = StorageType::microsoft(DiskFormat::Iso);
+    for name in ["copy.vhd", "copy.vhdx", "copy.vhds", "copy.iso"] {
+        let copy = scratch.path(name);
+        let create = || VirtualDisk::create(&copy);
+        for options in [
+            create().source(&disc),
+            create().source_with_type(&disc, StorageType::DETECT),
+            create().source_with_type(&other, iso),
+        ] {
+            let error = options.create().unwrap_err();
+            assert_eq!(error.code(), codes::ERROR_NOT_SUPPORTED, "{error:?}");
+            assert!(!copy.exists());
+        }
+    }
+}
+
 #[test]
 fn mirror_switches_to_the_copy() {
     let scratch = Scratch::new("mirror");
@@ -810,6 +1301,40 @@ fn fork_leaves_the_original_behind() {
 }
 
 #[test]
+fn copies_into_existing_files() {
+    let scratch = Scratch::new("existing");
+    let item = Guid::from_u128(1);
+    let targets = ["mirror.vhdx", "fork.vhdx"].map(|name| scratch.path(name));
+    let start = |disk: &VirtualDisk, number: usize, existing: bool| match (number, existing) {
+        (0, false) => disk.mirror(&targets[0], MirrorFlags::empty()),
+        (0, true) => disk.mirror(&targets[0], MirrorFlags::EXISTING_FILE),
+        (_, false) => disk.fork(&targets[1], ForkFlags::empty()),
+        (_, true) => disk.fork(&targets[1], ForkFlags::EXISTING_FILE),
+    };
+    for (number, target) in targets.iter().enumerate() {
+        let disk = dynamic_vhdx(&scratch.path(&format!("{number}.vhdx")), 64 * MIB);
+        disk.set_metadata(item, b"x").unwrap();
+        let error = start(&disk, number, true).unwrap_err();
+        assert_eq!(error.code(), codes::ERROR_FILE_NOT_FOUND);
+        drop(dynamic_vhdx(target, 32 * MIB));
+        let error = start(&disk, number, false).unwrap_err();
+        assert_eq!(error.code(), codes::ERROR_FILE_EXISTS);
+
+        let mut operation = start(&disk, number, true).unwrap();
+        wait_for_copy(&mut operation);
+        match number {
+            0 => disk.break_mirror().unwrap(),
+            _ => disk.complete_fork().unwrap(),
+        }
+        operation.wait().unwrap();
+        drop(disk);
+        let copy = VirtualDisk::open(target).open().unwrap();
+        assert_eq!(copy.size().unwrap().virtual_size, 64 * MIB);
+        assert_eq!(copy.metadata(item).unwrap(), b"x");
+    }
+}
+
+#[test]
 fn windows_ends_an_operation_with_its_thread() {
     let scratch = Scratch::new("thread");
     let disk = dynamic_vhdx(&scratch.path("disk.vhdx"), 64 * MIB);
@@ -822,11 +1347,63 @@ fn windows_ends_an_operation_with_its_thread() {
     assert_eq!(error.code(), codes::ERROR_OPERATION_ABORTED, "{error:?}");
 }
 
+/// Without that file, Windows would write past the end of its memory.
+#[test]
+fn vhd_sets_get_a_file_for_their_data() {
+    let scratch = Scratch::new("vhdset-data");
+    let source = scratch.path("source.vhdx");
+    let item = Guid::from_u128(1);
+    let disk = dynamic_vhdx(&source, 64 * MIB);
+    disk.set_metadata(item, b"x").unwrap();
+    drop(disk);
+    let files = || {
+        let mut files = [0, 0];
+        for file in std::fs::read_dir(&scratch.0).unwrap() {
+            let extension = file.unwrap().path().extension().unwrap().to_owned();
+            match extension.to_ascii_lowercase().to_str() {
+                Some("vhds") => files[0] += 1,
+                Some("avhdx") => files[1] += 1,
+                _ => {}
+            }
+        }
+        files
+    };
+    let options = |name: &str| VirtualDisk::create(scratch.path(name));
+    let moved = CreateFlags::VHD_SET_USE_ORIGINAL_BACKING_STORAGE;
+    // Windows goes by the extension if it doesn't know the vendor.
+    let nobodys = StorageType {
+        format: DiskFormat::Vhdx,
+        vendor: Guid::NIL,
+    };
+    let detected = |name| {
+        let options = options(name).size(64 * MIB);
+        options.storage_type(StorageType::DETECT)
+    };
+    for (number, options, has_item) in [
+        (1, options("1.vhds").size(64 * MIB), false),
+        (2, options("2.vhds").source(&source), true),
+        (3, detected("3.vhds"), false),
+        (4, detected("4.VHDS"), false),
+        // Windows drops the dot.
+        (5, detected("5.vhds."), false),
+        (6, detected("6.vhds").storage_type(nobodys), false),
+        (7, options("7.vhds").source(&source).flags(moved), true),
+    ] {
+        assert!(source.exists());
+        drop(options.create().unwrap());
+        assert_eq!(files(), [number, number]);
+        let path = scratch.path(&format!("{number}.vhds"));
+        let set = VirtualDisk::open(&path).open().unwrap();
+        assert_eq!(set.size().unwrap().virtual_size, 64 * MIB);
+        assert_eq!(set.metadata(item).is_ok(), has_item);
+    }
+    assert!(!source.exists());
+}
+
 #[test]
 fn vhd_set_snapshots() {
     let scratch = Scratch::new("vhdset");
     let path = scratch.path("disk.vhds");
-    // A VHD set needs its backing VHDX created with it.
     let set = VirtualDisk::create(&path)
         .size(64 * MIB)
         .flags(CreateFlags::CREATE_BACKING_STORAGE)
@@ -862,6 +1439,17 @@ fn vhd_set_snapshots() {
     assert_eq!(opens(first), [true, false]);
     assert_eq!(opens(second), [true, false]);
     assert_eq!(opens(kept), [false, true]);
+
+    // It knows its files only by relative paths.
+    let without = OpenFlags::IGNORE_RELATIVE_PARENT_LOCATOR;
+    let open = || VirtualDisk::open(&path).flags(without);
+    for options in [open(), open().read_only(true), open().snapshot_id(kept)] {
+        let error = options.open().unwrap_err();
+        assert_eq!(error.code(), codes::E_INVALIDARG, "{error:?}");
+    }
+    let other = VirtualDisk::create(scratch.path("other.vhds")).size(64 * MIB);
+    let error = other.open_flags(without).create().unwrap_err();
+    assert_eq!(error.code(), codes::E_INVALIDARG, "{error:?}");
 
     let set = VirtualDisk::open(&path).open().unwrap();
     set.delete_snapshot(second, DeleteSnapshotFlags::empty())

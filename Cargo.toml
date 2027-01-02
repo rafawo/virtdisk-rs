@@ -11,7 +11,7 @@ documentation = "https://docs.rs/virtdisk-rs"
 readme = "README.md"
 keywords = ["windows", "virtdisk", "vhd", "vhdx", "hyper-v"]
 categories = ["api-bindings", "os::windows-apis"]
-include = ["src/**", "tests/**", "README.md", "CHANGELOG.md", "LICENSE-MIT", "LICENSE-APACHE"]
+include = ["/src/**", "/tests/**", "/README.md", "/CHANGELOG.md", "/LICENSE-MIT", "/LICENSE-APACHE"]
 
 [package.metadata.docs.rs]
 default-target = "x86_64-pc-windows-msvc"
